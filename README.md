@@ -8,6 +8,7 @@ Built in Rust with [GPUI](https://www.gpui.rs) (the GPU-accelerated UI framework
 
 ## Features
 
+- **Drop and go.** The compact window is one big drop target. Drop files or folders to encrypt them; drop `.age` files to decrypt them. Type a passphrase (or let AgeVault suggest a strong one) and press Enter. Batch options, keys and recipients live in the **full view**, a sidebar layout one click away.
 - **Encrypt folders.** Drop in a folder and AgeVault packs it into a single **ZIP** or **7z** archive, then encrypts it to `name.zip.age` / `name.7z.age`. When you decrypt, the folder is unpacked again automatically.
 - **Passphrase or public keys.** Encrypt with a passphrase (scrypt), or to any number of recipients: post-quantum `age1pq1…`, classic `age1…`, or `ssh-ed25519` / `ssh-rsa` public keys.
 - **Key generation.** Create post-quantum (ML-KEM-768 + X25519) or classic X25519 key pairs. Copy them, or save the private key in the same format `age-keygen` writes.
@@ -16,6 +17,9 @@ Built in Rust with [GPUI](https://www.gpui.rs) (the GPU-accelerated UI framework
 - **Safe by default.** Output is written to a temporary file and only moved into place when complete, so a wrong key or a tampered file never leaves partial plaintext behind. Existing files are never overwritten: AgeVault picks a free name such as `photos (1)`. Archive entries that try to escape the output folder are rejected.
 - **5 languages.** English, 简体中文, 繁體中文, 日本語 and Français. The system language is picked automatically, and you can switch any time.
 - **Light and dark themes.** Follows the system appearance until you choose a theme.
+- **Its own look.** A custom icon set, pill buttons and grouped lists in an Apple-like style, with one blue accent. Files passed on the command line (or dropped on the exe) open straight into the window.
+- **Remembers for you.** Passphrase and public-key encryption each have their own page, switched with tabs above the key field. AgeVault reopens the page you used last, remembers the public keys that last worked, and the sidebar lists recent tasks; click one to show the result in its folder. Passphrases and private keys are never saved.
+- **Keys you can hand out.** Generate a key pair and export the public key as a file to share. Exporting the private key first shows a warning: lose it and the files can never be decrypted; leak it and anyone can decrypt them.
 - **Small native binary.** No Electron and no web view.
 
 ## Download
@@ -63,12 +67,16 @@ Turn off **Unpack folders automatically** on the Decrypt tab to keep the decrypt
 ```
 src/
   main.rs      app start-up, window, theme
-  app.rs       the user interface (GPUI view)
+  app.rs       the window: compact drop view and full sidebar view
+  ui.rs        design tokens, icon set, pill buttons, segmented controls, grouped lists
   jobs.rs      encrypt / decrypt files and folders, progress, safe output
   crypto.rs    age recipients, identities, key generation
   archive.rs   ZIP / 7z packing and unpacking
   i18n.rs      translations (compile-time checked: a missing string is a build error)
   settings.rs  preferences saved in the user config folder
+assets/
+  icons/       the custom icon set (SVG, 24 grid, 1.7 stroke)
+  app-icon.*   app icon (SVG for the UI, ICO embedded in the Windows exe by build.rs)
 ```
 
 ### Adding a language

@@ -12,15 +12,19 @@ categories = ["cryptography", "gui"]
 age = { version = "0.13.0", features = ["armor", "ssh"] }
 anyhow = "1.0.105"
 dirs = "7.0.0"
+getrandom = "0.3.4"
 gpui-kit = "0.13.0"
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
 sevenz-rust2 = { version = "0.27.0", default-features = false, features = ["compress", "util"] }
 sys-locale = "0.3.2"
 tempfile = "3.27.0"
-time = "0.3"
+time = { version = "0.3", features = ["local-offset"] }
 walkdir = "3.1.0"
 zip = { version = "9.9.0", default-features = false, features = ["deflate-flate2-zlib-rs", "time"] }
+
+[build-dependencies]
+embed-resource = "3.0.12"
 
 [profile.release]
 opt-level = 3

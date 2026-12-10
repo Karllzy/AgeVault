@@ -7,16 +7,11 @@ use std::time::Duration;
 
 use age::secrecy::{ExposeSecret, SecretString};
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, Icon, IconName, IndexPath, Sizable as _, StyledExt as _,
-    Theme, ThemeMode, TitleBar, WindowExt as _,
-    button::{Button, ButtonVariants as _},
-    h_flex,
-    input::{Input, InputState, Textarea, TextareaState},
+    ActiveTheme as _, IndexPath, Sizable as _, TitleBar, WindowExt as _, h_flex,
+    input::{Input, InputEvent, InputState, Textarea, TextareaState},
     notification::Notification,
-    progress::Progress as ProgressBar,
     select::{Select, SelectEvent, SelectState},
     switch::Switch,
-    tab::{Tab, TabBar},
     v_flex,
 };
 use gpui_kit::prelude::FluentBuilder as _;
@@ -26,7 +21,14 @@ use crate::archive::ArchiveFormat;
 use crate::crypto::{self, DecryptKey, EncryptKey, KeyPair};
 use crate::i18n::{self, Lang, t};
 use crate::jobs::{self, DecryptHint, DecryptOptions, EncryptOptions, Outcome, Stage};
-use crate::settings::Settings;
+use crate::settings::{HistoryEntry, Settings};
+use crate::ui::{
+    self, Glyph, Pal, chip, group, icon_btn, labeled_row, pill, row, section_label, segmented,
+};
+
+/// Window sizes of the two layouts.
+pub const COMPACT_SIZE: (f32, f32) = (580., 620.);
+pub const FULL_SIZE: (f32, f32) = (920., 680.);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Target {
@@ -44,6 +46,8 @@ struct RunningJob {
     progress: Arc<jobs::Progress>,
     index: Arc<AtomicUsize>,
     names: Vec<String>,
+    /// Public keys to remember if the job succeeds.
+    remember: Option<String>,
 }
 
 struct ResultLine {
@@ -57,8 +61,13 @@ type LangSelect = SelectState<Vec<&'static str>>;
 
 pub struct AgeVault {
     settings: Settings,
+    /// 0 = encrypt, 1 = decrypt, 2 = keys (full view only).
     tab: usize,
     lang_select: Entity<LangSelect>,
+    /// Compact view: the options group is unfolded.
+    show_options: bool,
+    /// Compact view: the dropped items are listed one by one.
+    show_list: bool,
 
     enc_items: Vec<PathBuf>,
     /// 0 = passphrase, 1 = public keys
@@ -76,6 +85,11 @@ pub struct AgeVault {
     dec_output: Option<PathBuf>,
 
     keypair: Option<KeyPair>,
+    /// The "keep your private key safe" dialog is open.
+    confirm_export: bool,
+    /// The glass switch slides from `mode_from[side]`; `mode_seq` restarts its animation.
+    mode_from: [usize; 2],
+    mode_seq: usize,
 
     job: Option<RunningJob>,
     results: Vec<ResultLine>,
@@ -101,6 +115,13 @@ impl AgeVault {
                 .auto_grow(3, 8)
                 .placeholder(s.recipients_placeholder)
         });
+        // The public keys that worked last time are filled in again.
+        if !settings.recipients.is_empty() {
+            enc_recipients.update(cx, |st, cx| {
+                st.set_value(settings.recipients.clone(), window, cx)
+            });
+        }
+        let (enc_mode, dec_mode) = (settings.enc_mode.min(1), settings.dec_mode.min(1));
         let dec_pass = cx.new(|cx| {
             InputState::new(window, cx)
                 .masked(true)
@@ -131,26 +152,161 @@ impl AgeVault {
             },
         );
 
+        let mut subs = vec![sub];
+        // Repaint as the user types, so the strength meter follows; Enter starts the job.
+        for (input, target) in [
+            (&enc_pass, Target::Encrypt),
+            (&enc_pass2, Target::Encrypt),
+            (&dec_pass, Target::Decrypt),
+        ] {
+            subs.push(cx.subscribe_in(
+                input,
+                window,
+                move |this, _, event: &InputEvent, window, cx| match event {
+                    InputEvent::Change => cx.notify(),
+                    InputEvent::PressEnter { .. } => this.start(target, window, cx),
+                    _ => {}
+                },
+            ));
+        }
+
         Self {
             settings,
             tab: 0,
             lang_select,
+            show_options: false,
+            show_list: false,
             enc_items: Vec::new(),
-            enc_mode: 0,
+            enc_mode,
             enc_pass,
             enc_pass2,
             enc_recipients,
             enc_output: None,
             dec_items: Vec::new(),
-            dec_mode: 0,
+            dec_mode,
             dec_pass,
             dec_identity,
             dec_output: None,
             keypair: None,
+            confirm_export: false,
+            mode_from: [enc_mode, dec_mode],
+            mode_seq: 0,
             job: None,
             results: Vec::new(),
             results_target: Target::Encrypt,
-            _subscriptions: vec![sub],
+            _subscriptions: subs,
+        }
+    }
+
+    /// The side the compact view works on.
+    fn target(&self) -> Target {
+        if self.tab == 1 {
+            Target::Decrypt
+        } else {
+            Target::Encrypt
+        }
+    }
+
+    fn items(&self, target: Target) -> &Vec<PathBuf> {
+        match target {
+            Target::Encrypt => &self.enc_items,
+            Target::Decrypt => &self.dec_items,
+        }
+    }
+
+    fn start(&mut self, target: Target, window: &mut Window, cx: &mut Context<Self>) {
+        match target {
+            Target::Encrypt => self.start_encrypt(window, cx),
+            Target::Decrypt => self.start_decrypt(window, cx),
+        }
+    }
+
+    fn set_advanced(&mut self, advanced: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.settings.advanced = advanced;
+        self.settings.save();
+        if !advanced && self.tab == 2 {
+            self.tab = 0;
+        }
+        let (w, h) = if advanced { FULL_SIZE } else { COMPACT_SIZE };
+        window.resize(size(px(w), px(h)));
+        cx.notify();
+    }
+
+    /// Compact view: `.age` files are opened, anything else is sealed.
+    fn drop_auto(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
+        if self.job.is_some() || paths.is_empty() {
+            return;
+        }
+        let all_age = paths.iter().all(|p| p.is_file() && is_age(p));
+        let target = if all_age {
+            Target::Decrypt
+        } else {
+            Target::Encrypt
+        };
+        self.tab = target as usize;
+        self.results.clear();
+        self.add_items(target, paths);
+        cx.notify();
+    }
+
+    /// Queues paths given at launch, routed like a drop.
+    pub fn open_paths(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
+        self.drop_auto(paths, cx);
+    }
+
+    /// Moves the queued items to the other side ("Will encrypt" ⇄ "Will decrypt").
+    fn switch_target(&mut self, cx: &mut Context<Self>) {
+        let from = self.target();
+        let to = match from {
+            Target::Encrypt => Target::Decrypt,
+            Target::Decrypt => Target::Encrypt,
+        };
+        let moved = std::mem::take(self.items_mut(from));
+        self.add_items(to, moved);
+        self.tab = to as usize;
+        self.results.clear();
+        cx.notify();
+    }
+
+    /// Picks a side's key method (its sub-page) and remembers it.
+    fn set_mode(&mut self, target: Target, mode: usize) {
+        self.mode_from[target as usize] = match target {
+            Target::Encrypt => self.enc_mode,
+            Target::Decrypt => self.dec_mode,
+        };
+        self.mode_seq += 1;
+        match target {
+            Target::Encrypt => {
+                self.enc_mode = mode;
+                self.settings.enc_mode = mode;
+            }
+            Target::Decrypt => {
+                self.dec_mode = mode;
+                self.settings.dec_mode = mode;
+            }
+        }
+        self.settings.save();
+    }
+
+    fn suggest(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let pass = ui::suggest_passphrase();
+        for input in [&self.enc_pass, &self.enc_pass2] {
+            input.update(cx, |st, cx| {
+                st.set_value(pass.clone(), window, cx);
+                st.set_masked(false, window, cx);
+            });
+        }
+        cx.write_to_clipboard(ClipboardItem::new_string(pass));
+        window.push_notification(Notification::success(t().copied), cx);
+        cx.notify();
+    }
+
+    fn clear_passphrases(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        for input in [&self.enc_pass, &self.enc_pass2, &self.dec_pass] {
+            input.update(cx, |st, cx| {
+                st.set_value("", window, cx);
+                st.set_masked(true, window, cx);
+            });
         }
     }
 
@@ -177,17 +333,9 @@ impl AgeVault {
         cx.notify();
     }
 
-    fn toggle_theme(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn toggle_theme(&mut self, cx: &mut Context<Self>) {
         let dark = !cx.theme().mode.is_dark();
-        Theme::change(
-            if dark {
-                ThemeMode::Dark
-            } else {
-                ThemeMode::Light
-            },
-            Some(window),
-            cx,
-        );
+        ui::apply_theme(dark, cx);
         self.settings.dark = Some(dark);
         self.settings.save();
         cx.notify();
@@ -299,6 +447,7 @@ impl AgeVault {
         if self.enc_items.is_empty() {
             return self.error(s.err_no_items, window, cx);
         }
+        let mut remember = None;
         let key = if self.enc_mode == 0 {
             let p = self.enc_pass.read(cx).value().to_string();
             let p2 = self.enc_pass2.read(cx).value().to_string();
@@ -315,7 +464,10 @@ impl AgeVault {
                 return self.error(s.err_no_recipients, window, cx);
             }
             match crypto::parse_recipients(&text) {
-                Ok(r) => EncryptKey::Recipients(r),
+                Ok(r) => {
+                    remember = Some(text.trim().to_string());
+                    EncryptKey::Recipients(r)
+                }
                 Err(e) => return self.error(format!("{e}"), window, cx),
             }
         };
@@ -332,6 +484,9 @@ impl AgeVault {
             window,
             cx,
         );
+        if let Some(job) = self.job.as_mut() {
+            job.remember = remember;
+        }
     }
 
     fn start_decrypt(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -388,6 +543,7 @@ impl AgeVault {
             progress: progress.clone(),
             index: index.clone(),
             names: items.iter().map(|p| display_name(p)).collect(),
+            remember: None,
         });
         self.results.clear();
         self.results_target = target;
@@ -451,7 +607,7 @@ impl AgeVault {
                         name: display_name(&src),
                         message: format!(
                             "→ {}{}",
-                            outcome.output.display(),
+                            display_name(&outcome.output),
                             if outcome.is_dir {
                                 std::path::MAIN_SEPARATOR_STR
                             } else {
@@ -476,10 +632,32 @@ impl AgeVault {
         self.items_mut(job.target)
             .retain(|p| !succeeded.contains(p));
 
+        // Remember what was done, and the public keys that worked.
+        let at = ::time::OffsetDateTime::now_utc().unix_timestamp();
+        let encrypt = job.target == Target::Encrypt;
+        self.settings
+            .record(self.results.iter().map(|r| HistoryEntry {
+                at,
+                encrypt,
+                ok: r.ok,
+                name: r.name.clone(),
+                output: r.output.clone(),
+            }));
+        if ok > 0
+            && let Some(keys) = job.remember
+        {
+            self.settings.recipients = keys;
+        }
+        self.settings.save();
+
         let summary = t()
             .summary
             .replace("{ok}", &ok.to_string())
             .replace("{fail}", &fail.to_string());
+        if fail == 0 {
+            // Don't leave a passphrase sitting in the window once it has been used.
+            self.clear_passphrases(window, cx);
+        }
         let note = if fail == 0 {
             Notification::success(summary)
         } else {
@@ -496,13 +674,31 @@ impl AgeVault {
         cx.notify();
     }
 
+    /// Exports the private key. Only called after the warning dialog was confirmed.
     fn save_key(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(kp) = &self.keypair else { return };
         let contents = kp.identity_file_contents(&now_utc());
+        self.save_text(contents, "age-key.txt", window, cx);
+    }
+
+    /// Exports the public key, to hand out to whoever will encrypt files for you.
+    fn save_public(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(kp) = &self.keypair else { return };
+        let contents = format!("{}\n", kp.public);
+        self.save_text(contents, "age-public-key.txt", window, cx);
+    }
+
+    fn save_text(
+        &mut self,
+        contents: String,
+        file_name: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let dir = dirs::document_dir()
             .or_else(dirs::home_dir)
             .unwrap_or_default();
-        let rx = cx.prompt_for_new_path(&dir, Some("age-key.txt"));
+        let rx = cx.prompt_for_new_path(&dir, Some(file_name));
         cx.spawn_in(window, async move |this, cx| {
             let Ok(Ok(Some(path))) = rx.await else { return };
             let result = std::fs::write(&path, contents);
@@ -567,634 +763,1301 @@ fn now_utc() -> String {
     )
 }
 
-// -------------------------------------------------------------------- rendering
-
-fn card(cx: &App) -> Div {
-    let theme = cx.theme();
-    v_flex()
-        .gap_3()
-        .p_4()
-        .rounded(theme.radius_lg)
-        .border_1()
-        .border_color(theme.border)
-        .bg(theme.background)
+/// Shortens a long key for display, e.g. `age1pq1qzjl…9wnk`. Copy keeps the full key.
+fn abbreviate(key: &str) -> String {
+    let chars: Vec<char> = key.chars().collect();
+    if chars.len() <= 72 {
+        return key.to_string();
+    }
+    let head: String = chars[..48].iter().collect();
+    let tail: String = chars[chars.len() - 16..].iter().collect();
+    format!("{head}…{tail}")
 }
 
-fn field_label(text: &'static str) -> Div {
-    div().text_sm().font_medium().child(text)
+fn is_age(p: &Path) -> bool {
+    p.extension().is_some_and(|e| e.eq_ignore_ascii_case("age"))
+}
+
+fn item_glyph(path: &Path) -> Glyph {
+    if path.is_dir() {
+        Glyph::Folder
+    } else if is_age(path) {
+        Glyph::FileAge
+    } else {
+        Glyph::File
+    }
+}
+
+// -------------------------------------------------------------------- rendering
+
+fn text(size: f32, color: Hsla) -> Div {
+    div().text_size(px(size)).text_color(color)
+}
+
+fn one_line(el: Div) -> Div {
+    el.min_w_0()
+        .overflow_hidden()
+        .whitespace_nowrap()
+        .text_ellipsis()
 }
 
 impl AgeVault {
-    fn render_title_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let dark = cx.theme().mode.is_dark();
+    fn render_title_bar(&self, p: Pal, cx: &mut Context<Self>) -> impl IntoElement {
+        let s = t();
+        let advanced = self.settings.advanced;
         TitleBar::new().child(
             h_flex()
                 .w_full()
                 .pr_2()
                 .justify_between()
                 .child(
-                    h_flex()
-                        .gap_2()
-                        .child(Icon::new(IconName::Asterisk).text_color(cx.theme().primary))
-                        .child(div().text_sm().font_semibold().child("AgeVault")),
+                    h_flex().gap(px(8.)).child(ui::app_icon(px(16.))).child(
+                        text(12., p.ink2)
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child("AgeVault"),
+                    ),
                 )
                 .child(
                     // `occlude` keeps these controls clickable: without it Windows treats
                     // the whole title bar as a window-drag area.
                     h_flex()
                         .occlude()
-                        .gap_1()
-                        .child(
-                            Icon::new(IconName::Globe)
-                                .small()
-                                .text_color(cx.theme().muted_foreground),
-                        )
+                        .gap(px(2.))
+                        .child(Glyph::Language.icon().size(px(14.)).text_color(p.ink3))
                         .child(
                             div()
-                                .w(px(124.))
-                                .child(Select::new(&self.lang_select).small()),
+                                .w(px(108.))
+                                .child(Select::new(&self.lang_select).small().appearance(false)),
                         )
                         .child(
-                            Button::new("theme")
-                                .ghost()
-                                .small()
-                                .icon(if dark { IconName::Sun } else { IconName::Moon })
-                                .tooltip(t().toggle_theme)
-                                .on_click(
-                                    cx.listener(|this, _, window, cx| {
-                                        this.toggle_theme(window, cx)
-                                    }),
-                                ),
+                            icon_btn("theme", if p.dark { Glyph::Light } else { Glyph::Dark })
+                                .tip(s.toggle_theme)
+                                .on_click(cx.listener(|this, _, _, cx| this.toggle_theme(cx))),
+                        )
+                        .child(
+                            icon_btn(
+                                "view",
+                                if advanced {
+                                    Glyph::Compact
+                                } else {
+                                    Glyph::Sidebar
+                                },
+                            )
+                            .tip(if advanced {
+                                s.compact_view
+                            } else {
+                                s.full_view
+                            })
+                            .on_click(cx.listener(
+                                move |this, _, window, cx| this.set_advanced(!advanced, window, cx),
+                            )),
                         ),
                 ),
         )
     }
 
-    fn render_drop_zone(&self, target: Target, cx: &mut Context<Self>) -> impl IntoElement {
+    // ---------------------------------------------------------------- shared pieces
+
+    /// The two pages of a side, e.g. "Encrypt with passphrase" and "Encrypt with public
+    /// keys": a full-width version of the segmented control used in Options, whose
+    /// raised tile slides to the chosen side.
+    fn render_method_tabs(
+        &self,
+        target: Target,
+        p: Pal,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
         let s = t();
-        let theme = cx.theme();
-        let (hint, id) = match target {
-            Target::Encrypt => (s.drop_hint, "drop-enc"),
-            Target::Decrypt => (s.drop_hint_decrypt, "drop-dec"),
+        let (mode, tabs) = match target {
+            Target::Encrypt => (
+                self.enc_mode,
+                [
+                    (Glyph::Password, s.enc_by_pass),
+                    (Glyph::People, s.enc_by_key),
+                ],
+            ),
+            Target::Decrypt => (
+                self.dec_mode,
+                [(Glyph::Password, s.dec_by_pass), (Glyph::Key, s.dec_by_key)],
+            ),
         };
-        v_flex()
-            .id(id)
-            .items_center()
-            .justify_center()
-            .gap_2()
-            .py_6()
-            .px_4()
-            .rounded(theme.radius_lg)
-            .border_2()
-            .border_dashed()
-            .border_color(theme.border)
-            .bg(theme.secondary)
-            .drag_over::<ExternalPaths>(|style, _, _, cx| {
-                style.border_color(cx.theme().primary).bg(cx.theme().accent)
-            })
-            .on_drop(cx.listener(move |this, paths: &ExternalPaths, _, cx| {
-                this.add_items(target, paths.paths().to_vec());
-                cx.notify();
-            }))
-            .child(
-                Icon::new(IconName::Inbox)
-                    .large()
-                    .text_color(theme.muted_foreground),
-            )
-            .child(div().text_base().font_medium().child(hint))
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(theme.muted_foreground)
-                    .child(s.drop_sub),
-            )
-            .child(
+        let from = self.mode_from[target as usize];
+
+        // Same raised tile as `ui::Segmented`.
+        let tile = div()
+            .absolute()
+            .top_0()
+            .bottom_0()
+            .w(relative(0.5))
+            .rounded(px(8.))
+            .bg(p.raised)
+            .shadow_xs()
+            .with_animation(
+                ("method-tile", target as usize * 1_000_000 + self.mode_seq),
+                Animation::new(Duration::from_millis(200)).with_easing(ease_out_quint()),
+                move |el, t| {
+                    let (a, b) = (from as f32 * 0.5, mode as f32 * 0.5);
+                    el.left(relative(a + (b - a) * t))
+                },
+            );
+
+        let labels = h_flex().absolute().top_0().left_0().size_full().children(
+            tabs.into_iter().enumerate().map(|(i, (glyph, label))| {
+                let on = i == mode;
                 h_flex()
-                    .gap_2()
-                    .pt_1()
+                    .id(("method-tab", i))
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
+                    .px(px(10.))
+                    .gap(px(7.))
+                    .justify_center()
+                    .text_color(if on { p.ink } else { p.ink2 })
+                    .when(!on, |el| {
+                        el.cursor_pointer()
+                            .hover(move |st| st.text_color(p.ink))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.set_mode(target, i);
+                                cx.notify();
+                            }))
+                    })
+                    .child(glyph.icon().size(px(15.)))
                     .child(
-                        Button::new(("add-files", target as usize))
-                            .outline()
-                            .small()
-                            .icon(IconName::File)
-                            .label(s.add_files)
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.pick_items(target, false, window, cx)
-                            })),
+                        one_line(div().text_size(px(13.)))
+                            .font_weight(if on {
+                                FontWeight::SEMIBOLD
+                            } else {
+                                FontWeight::MEDIUM
+                            })
+                            .child(label),
                     )
-                    .when(target == Target::Encrypt, |el| {
-                        el.child(
-                            Button::new("add-folder")
-                                .outline()
-                                .small()
-                                .icon(IconName::Folder)
-                                .label(s.add_folder)
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.pick_items(Target::Encrypt, true, window, cx)
-                                })),
-                        )
-                    }),
+            }),
+        );
+
+        div()
+            .w_full()
+            .h(px(36.))
+            .p(px(3.))
+            .rounded(px(10.))
+            .bg(p.fill)
+            .child(div().relative().size_full().child(tile).child(labels))
+    }
+
+    /// The key fields: passphrase(s), public keys or private key.
+    fn render_key_fields(&self, target: Target, p: Pal, cx: &mut Context<Self>) -> Div {
+        let s = t();
+        let mode = match target {
+            Target::Encrypt => self.enc_mode,
+            Target::Decrypt => self.dec_mode,
+        };
+        let label = match (target, mode) {
+            (_, 0) => s.passphrase,
+            (Target::Encrypt, _) => s.public_keys,
+            (Target::Decrypt, _) => s.private_key,
+        };
+        let area = match target {
+            Target::Encrypt => self.enc_recipients.clone(),
+            Target::Decrypt => self.dec_identity.clone(),
+        };
+        let header = h_flex()
+            .h(px(24.))
+            .justify_between()
+            .child(
+                text(12., p.ink2)
+                    .px(px(2.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(label),
+            )
+            .when(mode == 1, |el| {
+                el.child(
+                    pill(("load", target as usize), s.load_from_file)
+                        .plain()
+                        .glyph(Glyph::OpenFolder)
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.load_text_into(area.clone(), window, cx)
+                        })),
+                )
+            });
+        let field = v_flex().gap(px(8.)).child(header);
+        if mode == 0 {
+            return match target {
+                Target::Encrypt => {
+                    field
+                        .child(Input::new(&self.enc_pass).large().mask_toggle().suffix(
+                            pill("suggest", s.suggest).plain().on_click(
+                                cx.listener(|this, _, window, cx| this.suggest(window, cx)),
+                            ),
+                        ))
+                        .child(Input::new(&self.enc_pass2).large().mask_toggle())
+                        .child(self.render_strength(p, cx))
+                }
+                Target::Decrypt => field.child(Input::new(&self.dec_pass).large().mask_toggle()),
+            };
+        }
+        let area = match target {
+            Target::Encrypt => &self.enc_recipients,
+            Target::Decrypt => &self.dec_identity,
+        };
+        field.child(Textarea::new(area))
+    }
+
+    fn render_strength(&self, p: Pal, cx: &App) -> impl IntoElement {
+        let s = t();
+        let pass = self.enc_pass.read(cx).value();
+        let level = ui::strength(&pass);
+        let color = match level {
+            Some(0) => p.danger,
+            Some(1) => p.warning,
+            _ => p.success,
+        };
+        h_flex()
+            .gap(px(8.))
+            .px(px(2.))
+            .child(h_flex().flex_1().gap(px(4.)).children((0..4).map(|i| {
+                div()
+                    .flex_1()
+                    .h(px(4.))
+                    .rounded_full()
+                    .bg(if level.is_some_and(|l| i <= l) {
+                        color
+                    } else {
+                        p.fill
+                    })
+            })))
+            .child(
+                text(12., color)
+                    .min_w(px(28.))
+                    .text_right()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(level.map(|l| s.strength[l]).unwrap_or("")),
             )
     }
 
-    fn render_items(&self, target: Target, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_output_control(&self, target: Target, p: Pal, cx: &mut Context<Self>) -> Div {
         let s = t();
-        let theme = cx.theme();
-        let items = match target {
-            Target::Encrypt => &self.enc_items,
-            Target::Decrypt => &self.dec_items,
+        let current = match target {
+            Target::Encrypt => self.enc_output.clone(),
+            Target::Decrypt => self.dec_output.clone(),
         };
+        h_flex()
+            .min_w_0()
+            .gap(px(4.))
+            .child(
+                one_line(text(13., p.ink2).max_w(px(240.))).child(match &current {
+                    Some(dir) => display_name(dir),
+                    None => s.same_as_source.to_string(),
+                }),
+            )
+            .child(
+                pill(("choose-out", target as usize), s.choose)
+                    .plain()
+                    .on_click(
+                        cx.listener(move |this, _, window, cx| {
+                            this.pick_output(target, window, cx)
+                        }),
+                    ),
+            )
+            .when(current.is_some(), |el| {
+                el.child(
+                    icon_btn(("reset-out", target as usize), Glyph::Close)
+                        .size(px(22.))
+                        .tip(s.reset)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            match target {
+                                Target::Encrypt => this.enc_output = None,
+                                Target::Decrypt => this.dec_output = None,
+                            }
+                            cx.notify();
+                        })),
+                )
+            })
+    }
+
+    /// Method, format, armor / unpack and output folder, as a grouped list.
+    fn render_options(&self, target: Target, p: Pal, cx: &mut Context<Self>) -> Div {
+        let s = t();
+        let mut rows = Vec::new();
+        match target {
+            Target::Encrypt => {
+                let format_ix = match self.settings.format {
+                    ArchiveFormat::Zip => 0,
+                    ArchiveFormat::SevenZ => 1,
+                };
+                rows.push(
+                    labeled_row(
+                        s.folder_format,
+                        segmented("format", ["ZIP", "7z"], format_ix).on_select(self.on_set(
+                            |this, ix| {
+                                this.settings.format = if ix == 0 {
+                                    ArchiveFormat::Zip
+                                } else {
+                                    ArchiveFormat::SevenZ
+                                };
+                                this.settings.save();
+                            },
+                            cx,
+                        )),
+                        p,
+                    )
+                    .into_any_element(),
+                );
+                rows.push(
+                    labeled_row(
+                        s.armor,
+                        Switch::new("armor")
+                            .checked(self.settings.armor)
+                            .on_change(cx.listener(|this, checked: &bool, _, cx| {
+                                this.settings.armor = *checked;
+                                this.settings.save();
+                                cx.notify();
+                            })),
+                        p,
+                    )
+                    .into_any_element(),
+                );
+            }
+            Target::Decrypt => {
+                rows.push(
+                    labeled_row(
+                        s.auto_extract,
+                        Switch::new("auto-extract")
+                            .checked(self.settings.auto_extract)
+                            .on_change(cx.listener(|this, checked: &bool, _, cx| {
+                                this.settings.auto_extract = *checked;
+                                this.settings.save();
+                                cx.notify();
+                            })),
+                        p,
+                    )
+                    .into_any_element(),
+                );
+            }
+        }
+        rows.push(
+            labeled_row(
+                s.output_folder,
+                self.render_output_control(target, p, cx),
+                p,
+            )
+            .into_any_element(),
+        );
+        group(rows, p)
+    }
+
+    /// Wraps a state change for a segmented control.
+    fn on_set(
+        &self,
+        f: impl Fn(&mut Self, usize) + 'static,
+        cx: &mut Context<Self>,
+    ) -> impl Fn(usize, &mut Window, &mut App) + 'static {
+        let this = cx.entity().downgrade();
+        move |ix, _, cx| {
+            this.update(cx, |this, cx| {
+                f(this, ix);
+                cx.notify();
+            })
+            .ok();
+        }
+    }
+
+    /// One-line summary of the folded options, e.g. "ZIP · Binary · Same folder".
+    fn options_summary(&self, target: Target) -> String {
+        let s = t();
+        let out = |dir: &Option<PathBuf>| match dir {
+            Some(d) => display_name(d),
+            None => s.same_as_source.to_string(),
+        };
+        match target {
+            Target::Encrypt => format!(
+                "{} · {} · {}",
+                match self.settings.format {
+                    ArchiveFormat::Zip => "ZIP",
+                    ArchiveFormat::SevenZ => "7z",
+                },
+                if self.settings.armor {
+                    s.armored
+                } else {
+                    s.binary
+                },
+                out(&self.enc_output)
+            ),
+            Target::Decrypt => out(&self.dec_output),
+        }
+    }
+
+    fn render_progress(&self, job: &RunningJob, p: Pal) -> Div {
+        let s = t();
+        let stage = match job.progress.stage() {
+            Stage::Compressing => s.stage_compressing,
+            Stage::Encrypting => s.stage_encrypting,
+            Stage::Decrypting => s.stage_decrypting,
+            Stage::Extracting => s.stage_extracting,
+            Stage::Idle => "…",
+        };
+        let i = job
+            .index
+            .load(Ordering::Relaxed)
+            .min(job.names.len().saturating_sub(1));
+        let name = job.names.get(i).cloned().unwrap_or_default();
+        let fraction = job.progress.fraction();
+        let progress = job.progress.clone();
+        v_flex()
+            .gap(px(10.))
+            .child(
+                h_flex()
+                    .gap(px(12.))
+                    .child(one_line(text(13., p.ink).flex_1()).child(format!(
+                        "{stage}… {}/{} · {name}",
+                        i + 1,
+                        job.names.len()
+                    )))
+                    .when_some(fraction, |el, f| {
+                        el.child(
+                            text(13., p.ink2)
+                                .font_weight(FontWeight::MEDIUM)
+                                .child(format!("{:.0}%", f * 100.)),
+                        )
+                    })
+                    .child(pill("cancel", s.cancel).on_click(move |_, _, _| {
+                        progress.cancelled.store(true, Ordering::Relaxed)
+                    })),
+            )
+            .child(ui::progress_bar(fraction, p))
+    }
+
+    fn render_results(&self, p: Pal) -> Div {
+        let s = t();
+        group(
+            self.results
+                .iter()
+                .enumerate()
+                .map(|(i, r)| {
+                    row()
+                        .child(
+                            if r.ok { Glyph::Check } else { Glyph::Alert }
+                                .icon()
+                                .size(px(20.))
+                                .text_color(if r.ok { p.success } else { p.danger }),
+                        )
+                        .child(
+                            v_flex()
+                                .flex_1()
+                                .min_w_0()
+                                .child(
+                                    one_line(text(13., p.ink))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .child(r.name.clone()),
+                                )
+                                .child(
+                                    one_line(text(12., if r.ok { p.ink2 } else { p.danger }))
+                                        .child(r.message.clone()),
+                                ),
+                        )
+                        .when_some(r.output.clone(), |el, out| {
+                            el.child(
+                                icon_btn(("reveal", i), Glyph::Reveal)
+                                    .tip(s.show_in_folder)
+                                    .on_click(move |_, _, cx| cx.reveal_path(&out)),
+                            )
+                        })
+                        .into_any_element()
+                })
+                .collect(),
+            p,
+        )
+    }
+
+    fn render_item_rows(&self, target: Target, p: Pal, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let s = t();
         let format_name = match self.settings.format {
             ArchiveFormat::Zip => "ZIP",
             ArchiveFormat::SevenZ => "7z",
         };
-        v_flex()
-            .gap_1()
-            .children(items.iter().enumerate().map(|(i, path)| {
-                let is_dir = path.is_dir();
-                let sub = if is_dir && target == Target::Encrypt {
+        let busy = self.job.is_some();
+        self.items(target)
+            .iter()
+            .enumerate()
+            .map(|(i, path)| {
+                let sub = if path.is_dir() && target == Target::Encrypt {
                     s.folder_will_pack.replace("{}", format_name)
                 } else {
                     path.parent()
                         .map(|p| p.display().to_string())
                         .unwrap_or_default()
                 };
-                h_flex()
-                    .gap_3()
-                    .px_3()
-                    .py_2()
-                    .rounded(theme.radius)
-                    .bg(theme.secondary)
+                row()
+                    .child(item_glyph(path).icon().size(px(20.)).text_color(p.accent))
                     .child(
-                        Icon::new(if is_dir {
-                            IconName::Folder
-                        } else {
-                            IconName::File
-                        })
-                        .text_color(theme.muted_foreground),
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .child(one_line(text(13., p.ink)).child(display_name(path)))
+                            .child(one_line(text(12., p.ink3)).child(sub)),
+                    )
+                    .when(!busy, |el| {
+                        el.child(
+                            icon_btn(("remove", i), Glyph::Close)
+                                .size(px(24.))
+                                .tip(s.remove)
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    let list = this.items_mut(target);
+                                    if i < list.len() {
+                                        list.remove(i);
+                                    }
+                                    cx.notify();
+                                })),
+                        )
+                    })
+                    .into_any_element()
+            })
+            .collect()
+    }
+
+    fn primary_label(&self, target: Target) -> String {
+        let s = t();
+        let n = self.items(target).len();
+        let verb = match target {
+            Target::Encrypt => s.encrypt,
+            Target::Decrypt => s.decrypt,
+        };
+        if n > 1 {
+            format!("{verb} · {n}")
+        } else {
+            verb.to_string()
+        }
+    }
+
+    // ---------------------------------------------------------------- compact view
+
+    fn render_compact(&self, p: Pal, cx: &mut Context<Self>) -> AnyElement {
+        let target = self.target();
+        let showing_results =
+            self.job.is_none() && self.results_target == target && !self.results.is_empty();
+        let body = if self.items(target).is_empty() && self.job.is_none() && !showing_results {
+            self.render_empty(p, cx).into_any_element()
+        } else {
+            self.render_ready(target, showing_results, p, cx)
+                .into_any_element()
+        };
+        div()
+            .id("compact")
+            .size_full()
+            .flex()
+            .flex_col()
+            .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| {
+                this.drop_auto(paths.paths().to_vec(), cx)
+            }))
+            .child(body)
+            .into_any_element()
+    }
+
+    fn render_empty(&self, p: Pal, cx: &mut Context<Self>) -> impl IntoElement {
+        let s = t();
+        v_flex().flex_1().p(px(20.)).pt(px(4.)).child(
+            v_flex()
+                .id("drop")
+                .flex_1()
+                .items_center()
+                .justify_center()
+                .gap(px(14.))
+                .px(px(24.))
+                .rounded(px(18.))
+                .border_2()
+                .border_dashed()
+                .border_color(p.hairline)
+                .drag_over::<ExternalPaths>(move |style, _, _, _| {
+                    style.border_color(p.accent).bg(p.accent_soft)
+                })
+                .child(
+                    // The illustration: a padlock in a soft double halo.
+                    div()
+                        .size(px(112.))
+                        .rounded_full()
+                        .bg(p.accent_soft.opacity(0.5))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(
+                            div()
+                                .size(px(80.))
+                                .rounded_full()
+                                .bg(p.accent_soft)
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .child(Glyph::Lock.icon().size(px(40.)).text_color(p.accent)),
+                        ),
+                )
+                .child(
+                    text(20., p.ink)
+                        .pt(px(6.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(s.drop_title),
+                )
+                .child(
+                    text(13., p.ink2)
+                        .max_w(px(360.))
+                        .text_center()
+                        .child(s.drop_sub),
+                )
+                .child(
+                    h_flex()
+                        .pt(px(8.))
+                        .gap(px(10.))
+                        .child(pill("files", s.choose_files).glyph(Glyph::File).on_click(
+                            cx.listener(|this, _, window, cx| this.pick_auto(false, window, cx)),
+                        ))
+                        .child(
+                            pill("folder", s.choose_folder)
+                                .glyph(Glyph::Folder)
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.pick_auto(true, window, cx)
+                                })),
+                        ),
+                ),
+        )
+    }
+
+    /// The summary card: a stack of tiles, the names and the direction chip.
+    fn render_summary_card(&self, target: Target, p: Pal, cx: &mut Context<Self>) -> Div {
+        let s = t();
+        let items = self.items(target);
+        let busy = self.job.is_some();
+        let (name, more, sub, glyph) = match items.first() {
+            Some(first) => (
+                display_name(first),
+                (items.len() > 1)
+                    .then(|| s.and_more.replace("{n}", &(items.len() - 1).to_string())),
+                if items.len() > 1 {
+                    items[1..]
+                        .iter()
+                        .map(|p| display_name(p))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                } else {
+                    first
+                        .parent()
+                        .map(|p| p.display().to_string())
+                        .unwrap_or_default()
+                },
+                item_glyph(first),
+            ),
+            // Everything finished: show what came out.
+            None => (
+                self.results
+                    .first()
+                    .map(|r| r.name.clone())
+                    .unwrap_or_default(),
+                (self.results.len() > 1).then(|| {
+                    s.and_more
+                        .replace("{n}", &(self.results.len() - 1).to_string())
+                }),
+                String::new(),
+                Glyph::Sealed,
+            ),
+        };
+        let stacked = items.len() > 1;
+        let tile = |left: f32, top: f32, bg: Hsla| {
+            div()
+                .absolute()
+                .left(px(left))
+                .top(px(top))
+                .w(px(38.))
+                .h(px(44.))
+                .rounded(px(8.))
+                .bg(bg)
+        };
+        let (chip_glyph, chip_text) = match target {
+            Target::Encrypt => (Glyph::Lock, s.will_encrypt),
+            Target::Decrypt => (Glyph::Unlock, s.will_decrypt),
+        };
+        v_flex()
+            .rounded(px(14.))
+            .bg(p.group)
+            .when(!p.dark, |el| el.border_1().border_color(p.hairline))
+            .overflow_hidden()
+            .child(
+                h_flex()
+                    .id("summary")
+                    .gap(px(14.))
+                    .p(px(14.))
+                    .when(!items.is_empty(), |el| {
+                        el.cursor_pointer().on_click(cx.listener(|this, _, _, cx| {
+                            this.show_list = !this.show_list;
+                            cx.notify();
+                        }))
+                    })
+                    .child(
+                        div()
+                            .relative()
+                            .flex_none()
+                            .size(px(52.))
+                            .when(stacked, |el| {
+                                el.child(tile(13., 0., p.accent.opacity(0.3))).child(tile(
+                                    2.,
+                                    3.,
+                                    p.accent.opacity(0.55),
+                                ))
+                            })
+                            .child(
+                                tile(7., 6., p.accent)
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .child(glyph.icon().size(px(22.)).text_color(p.on_accent)),
+                            ),
                     )
                     .child(
                         v_flex()
                             .flex_1()
                             .min_w_0()
-                            .overflow_hidden()
+                            .gap(px(2.))
                             .child(
-                                div()
-                                    .text_sm()
-                                    .font_medium()
-                                    .whitespace_nowrap()
-                                    .text_ellipsis()
-                                    .child(display_name(path)),
+                                h_flex()
+                                    .min_w_0()
+                                    .gap(px(6.))
+                                    .child(
+                                        one_line(text(15., p.ink))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .child(name),
+                                    )
+                                    .when_some(more, |el, more| {
+                                        el.child(text(15., p.ink2).flex_none().child(more))
+                                    }),
                             )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(theme.muted_foreground)
-                                    .whitespace_nowrap()
-                                    .text_ellipsis()
-                                    .child(sub),
-                            ),
+                            .when(!sub.is_empty(), |el| {
+                                el.child(one_line(text(12., p.ink2)).child(sub))
+                            }),
+                    )
+                    .when(!items.is_empty() && !busy, |el| {
+                        el.child(
+                            chip(chip_glyph, chip_text, p)
+                                .cursor_pointer()
+                                .hover(move |st| st.bg(p.accent_soft.opacity(1.6)))
+                                .tooltip(|w, cx| {
+                                    gpui_kit::component::tooltip::Tooltip::new(t().switch_mode)
+                                        .build(w, cx)
+                                })
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.switch_target(cx)
+                                })),
+                        )
+                    }),
+            )
+            .when(self.show_list && !items.is_empty(), |el| {
+                el.child(div().h(px(1.)).bg(p.hairline))
+                    .children(self.render_item_rows(target, p, cx))
+            })
+    }
+
+    fn render_ready(
+        &self,
+        target: Target,
+        showing_results: bool,
+        p: Pal,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let s = t();
+        let content = v_flex()
+            .gap(px(18.))
+            .child(self.render_summary_card(target, p, cx))
+            .map(|el| {
+                if let Some(job) = self.job.as_ref() {
+                    el.child(self.render_progress(job, p))
+                } else if showing_results {
+                    el.child(self.render_results(p))
+                } else {
+                    el.child(
+                        v_flex()
+                            .gap(px(14.))
+                            .child(self.render_method_tabs(target, p, cx))
+                            .child(self.render_key_fields(target, p, cx)),
                     )
                     .child(
-                        Button::new(("remove", i))
-                            .ghost()
-                            .xsmall()
-                            .icon(IconName::Close)
-                            .tooltip(s.remove)
-                            .disabled(self.job.is_some())
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                let list = this.items_mut(target);
-                                if i < list.len() {
-                                    list.remove(i);
+                        v_flex()
+                            .gap(px(10.))
+                            .child(
+                                h_flex()
+                                    .id("options")
+                                    .gap(px(8.))
+                                    .h(px(40.))
+                                    .px(px(12.))
+                                    .rounded(px(10.))
+                                    .border_1()
+                                    .border_color(p.hairline)
+                                    .cursor_pointer()
+                                    .hover(move |st| st.bg(p.fill.opacity(0.5)))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.show_options = !this.show_options;
+                                        cx.notify();
+                                    }))
+                                    .child(
+                                        Glyph::Disclose
+                                            .icon()
+                                            .size(px(14.))
+                                            .text_color(p.ink2)
+                                            .when(self.show_options, |icon| {
+                                                icon.rotate(radians(std::f32::consts::FRAC_PI_2))
+                                            }),
+                                    )
+                                    .child(text(13., p.ink).flex_none().child(s.options))
+                                    .child(
+                                        one_line(text(12., p.ink2).flex_1().text_right())
+                                            .child(self.options_summary(target)),
+                                    ),
+                            )
+                            .when(self.show_options, |el| {
+                                el.child(self.render_options(target, p, cx))
+                            }),
+                    )
+                }
+            });
+
+        let footer = h_flex().gap(px(10.)).map(|el| {
+            if self.job.is_some() {
+                el
+            } else if showing_results {
+                el.child(
+                    pill("done", s.done)
+                        .primary()
+                        .large()
+                        .grow()
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.results.clear();
+                            cx.notify();
+                        })),
+                )
+            } else {
+                el.child(pill("clear", s.cancel).large().on_click(cx.listener(
+                    move |this, _, _, cx| {
+                        this.items_mut(target).clear();
+                        this.show_list = false;
+                        cx.notify();
+                    },
+                )))
+                .child(
+                    pill("run", self.primary_label(target))
+                        .primary()
+                        .large()
+                        .grow()
+                        .glyph(match target {
+                            Target::Encrypt => Glyph::Lock,
+                            Target::Decrypt => Glyph::Unlock,
+                        })
+                        .on_click(
+                            cx.listener(move |this, _, window, cx| this.start(target, window, cx)),
+                        ),
+                )
+            }
+        });
+
+        v_flex()
+            .flex_1()
+            .min_h_0()
+            .child(
+                div()
+                    .id("compact-scroll")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .child(content.px(px(24.)).pt(px(6.)).pb(px(16.))),
+            )
+            .child(footer.px(px(24.)).pt(px(4.)).pb(px(20.)))
+    }
+
+    /// Compact view's file picker: routes the picks like a drop.
+    fn pick_auto(&mut self, directories: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: !directories,
+            directories,
+            multiple: true,
+            prompt: None,
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            if let Ok(Ok(Some(paths))) = rx.await {
+                this.update(cx, |this, cx| this.drop_auto(paths, cx)).ok();
+            }
+        })
+        .detach();
+    }
+
+    // ---------------------------------------------------------------- full view
+
+    fn render_sidebar(&self, p: Pal, cx: &mut Context<Self>) -> impl IntoElement {
+        let s = t();
+        let entries = [
+            (Glyph::Lock, s.tab_encrypt, self.enc_items.len()),
+            (Glyph::Unlock, s.tab_decrypt, self.dec_items.len()),
+            (Glyph::Key, s.tab_keys, 0),
+        ];
+        v_flex()
+            .w(px(200.))
+            .flex_none()
+            .h_full()
+            .px(px(10.))
+            .py(px(8.))
+            .gap(px(2.))
+            .bg(p.sidebar)
+            .border_r_1()
+            .border_color(p.hairline)
+            .children(
+                entries
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, (glyph, label, count))| {
+                        let on = self.tab == i;
+                        h_flex()
+                            .id(("nav", i))
+                            .h(px(34.))
+                            .px(px(10.))
+                            .gap(px(10.))
+                            .rounded(px(8.))
+                            .cursor_pointer()
+                            .map(|el| {
+                                if on {
+                                    el.bg(p.accent_soft).text_color(p.accent)
+                                } else {
+                                    el.text_color(p.ink).hover(move |st| st.bg(p.fill))
                                 }
+                            })
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.tab = i;
                                 cx.notify();
+                            }))
+                            .child(glyph.icon().size(px(17.)).text_color(if on {
+                                p.accent
+                            } else {
+                                p.ink2
+                            }))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .text_size(px(13.))
+                                    .font_weight(if on {
+                                        FontWeight::SEMIBOLD
+                                    } else {
+                                        FontWeight::NORMAL
+                                    })
+                                    .child(label),
+                            )
+                            .when(count > 0, |el| {
+                                el.child(text(12., p.ink3).child(count.to_string()))
+                            })
+                    }),
+            )
+            .child(self.render_history(p, cx))
+    }
+
+    /// "Recent": the tasks done in this app, newest first. A click shows the result.
+    fn render_history(&self, p: Pal, cx: &mut Context<Self>) -> impl IntoElement {
+        let s = t();
+        let offset = ::time::UtcOffset::current_local_offset().unwrap_or(::time::UtcOffset::UTC);
+        let today = ::time::OffsetDateTime::now_utc().to_offset(offset).date();
+        let history = &self.settings.history;
+        v_flex()
+            .flex_1()
+            .min_h_0()
+            .mt(px(14.))
+            .child(
+                h_flex()
+                    .h(px(24.))
+                    .pl(px(10.))
+                    .justify_between()
+                    .child(
+                        text(11., p.ink3)
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(s.recent),
+                    )
+                    .when(!history.is_empty(), |el| {
+                        el.child(
+                            icon_btn("clear-history", Glyph::Close)
+                                .size(px(22.))
+                                .tip(s.clear_history)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.settings.history.clear();
+                                    this.settings.save();
+                                    cx.notify();
+                                })),
+                        )
+                    }),
+            )
+            .when(history.is_empty(), |el| {
+                el.child(text(12., p.ink3).px(px(10.)).py(px(4.)).child(s.no_history))
+            })
+            .child(
+                v_flex()
+                    .id("history")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .children(history.iter().enumerate().map(|(i, h)| {
+                        let when = ::time::OffsetDateTime::from_unix_timestamp(h.at)
+                            .map(|t| t.to_offset(offset))
+                            .map(|t| {
+                                if t.date() == today {
+                                    format!("{:02}:{:02}", t.hour(), t.minute())
+                                } else {
+                                    format!(
+                                        "{:02}-{:02} {:02}:{:02}",
+                                        t.month() as u8,
+                                        t.day(),
+                                        t.hour(),
+                                        t.minute()
+                                    )
+                                }
+                            })
+                            .unwrap_or_default();
+                        let (glyph, color) = match (h.ok, h.encrypt) {
+                            (false, _) => (Glyph::Alert, p.danger),
+                            (true, true) => (Glyph::Lock, p.ink2),
+                            (true, false) => (Glyph::Unlock, p.ink2),
+                        };
+                        let output = h.output.clone().filter(|o| o.exists());
+                        h_flex()
+                            .id(("hist", i))
+                            .flex_none()
+                            .gap(px(9.))
+                            .px(px(10.))
+                            .py(px(5.))
+                            .rounded(px(8.))
+                            .child(glyph.icon().size(px(14.)).text_color(color))
+                            .child(
+                                v_flex()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .child(one_line(text(12., p.ink)).child(h.name.clone()))
+                                    .child(text(11., p.ink3).child(when)),
+                            )
+                            .when_some(output, |el, out| {
+                                el.cursor_pointer()
+                                    .hover(move |st| st.bg(p.fill))
+                                    .on_click(move |_, _, cx| cx.reveal_path(&out))
+                            })
+                    })),
+            )
+    }
+
+    fn render_full(&self, p: Pal, cx: &mut Context<Self>) -> impl IntoElement {
+        let s = t();
+        let (title, body, footer) = match self.tab {
+            0 | 1 => {
+                let target = self.target();
+                (
+                    if target == Target::Encrypt {
+                        s.tab_encrypt
+                    } else {
+                        s.tab_decrypt
+                    },
+                    self.render_section(target, p, cx).into_any_element(),
+                    Some(self.render_section_footer(target, p, cx)),
+                )
+            }
+            _ => (s.tab_keys, self.render_keys(p, cx).into_any_element(), None),
+        };
+        h_flex()
+            .size_full()
+            .child(self.render_sidebar(p, cx))
+            .child(
+                v_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
+                    .child(
+                        div()
+                            .id("full-scroll")
+                            .flex_1()
+                            .min_h_0()
+                            .overflow_y_scroll()
+                            .child(
+                                v_flex()
+                                    .max_w(px(760.))
+                                    .px(px(28.))
+                                    .pt(px(12.))
+                                    .pb(px(24.))
+                                    .gap(px(22.))
+                                    .child(
+                                        text(24., p.ink).font_weight(FontWeight::BOLD).child(title),
+                                    )
+                                    .child(body),
+                            ),
+                    )
+                    .when_some(footer, |el, footer| el.child(footer)),
+            )
+    }
+
+    fn render_section(&self, target: Target, p: Pal, cx: &mut Context<Self>) -> impl IntoElement {
+        let s = t();
+        let mut rows = self.render_item_rows(target, p, cx);
+        rows.push(
+            row()
+                .gap(px(4.))
+                .child(
+                    pill(("add-files", target as usize), s.add_files)
+                        .plain()
+                        .glyph(Glyph::Add)
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.pick_items(target, false, window, cx)
+                        })),
+                )
+                .when(target == Target::Encrypt, |el| {
+                    el.child(
+                        pill("add-folder", s.add_folder)
+                            .plain()
+                            .glyph(Glyph::Folder)
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.pick_items(Target::Encrypt, true, window, cx)
                             })),
                     )
-            }))
-            .when(items.len() > 1, |el| {
+                })
+                .into_any_element(),
+        );
+        let showing_results =
+            self.job.is_none() && self.results_target == target && !self.results.is_empty();
+        v_flex()
+            .gap(px(22.))
+            .child(
+                v_flex()
+                    .id(("drop-list", target as usize))
+                    .rounded(px(12.))
+                    .drag_over::<ExternalPaths>(move |style, _, _, _| style.bg(p.accent_soft))
+                    .on_drop(cx.listener(move |this, paths: &ExternalPaths, _, cx| {
+                        this.add_items(target, paths.paths().to_vec());
+                        cx.notify();
+                    }))
+                    .child(section_label(s.items, p))
+                    .child(group(rows, p)),
+            )
+            .child(
+                v_flex()
+                    .gap(px(14.))
+                    .child(self.render_method_tabs(target, p, cx))
+                    .child(self.render_key_fields(target, p, cx)),
+            )
+            .child(
+                v_flex()
+                    .child(section_label(s.options, p))
+                    .child(self.render_options(target, p, cx)),
+            )
+            .when(showing_results, |el| {
                 el.child(
-                    h_flex().justify_end().child(
-                        Button::new(("clear", target as usize))
-                            .ghost()
-                            .xsmall()
-                            .label(s.clear)
-                            .disabled(self.job.is_some())
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.items_mut(target).clear();
-                                cx.notify();
-                            })),
-                    ),
+                    v_flex()
+                        .child(section_label(s.results, p))
+                        .child(self.render_results(p)),
                 )
             })
     }
 
-    fn render_output_row(&self, target: Target, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_section_footer(&self, target: Target, p: Pal, cx: &mut Context<Self>) -> AnyElement {
         let s = t();
-        let theme = cx.theme();
-        let current = match target {
-            Target::Encrypt => self.enc_output.clone(),
-            Target::Decrypt => self.dec_output.clone(),
-        };
-        v_flex().gap_2().child(field_label(s.output_folder)).child(
-            h_flex()
-                .gap_2()
-                .child(Icon::new(IconName::FolderOpen).text_color(theme.muted_foreground))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .overflow_hidden()
-                        .text_sm()
-                        .whitespace_nowrap()
-                        .text_ellipsis()
-                        .when(current.is_none(), |el| {
-                            el.text_color(theme.muted_foreground)
-                        })
-                        .child(match &current {
-                            Some(p) => p.display().to_string(),
-                            None => s.same_as_source.to_string(),
-                        }),
-                )
-                .child(
-                    Button::new(("choose-out", target as usize))
-                        .outline()
-                        .small()
-                        .label(s.choose)
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.pick_output(target, window, cx)
-                        })),
-                )
-                .when(current.is_some(), |el| {
-                    el.child(
-                        Button::new(("reset-out", target as usize))
-                            .ghost()
-                            .small()
-                            .label(s.reset)
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                match target {
-                                    Target::Encrypt => this.enc_output = None,
-                                    Target::Decrypt => this.dec_output = None,
-                                }
-                                cx.notify();
-                            })),
-                    )
-                }),
-        )
-    }
-
-    fn render_action(&self, target: Target, cx: &mut Context<Self>) -> AnyElement {
-        let s = t();
-        if let Some(job) = self.job.as_ref().filter(|j| j.target == target) {
-            let stage = match job.progress.stage() {
-                Stage::Compressing => s.stage_compressing,
-                Stage::Encrypting => s.stage_encrypting,
-                Stage::Decrypting => s.stage_decrypting,
-                Stage::Extracting => s.stage_extracting,
-                Stage::Idle => "…",
-            };
-            let i = job
-                .index
-                .load(Ordering::Relaxed)
-                .min(job.names.len().saturating_sub(1));
-            let name = job.names.get(i).cloned().unwrap_or_default();
-            let fraction = job.progress.fraction();
-            let progress = job.progress.clone();
-            return v_flex()
-                .gap_2()
-                .child(
-                    h_flex()
-                        .gap_2()
-                        .justify_between()
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .text_sm()
-                                .whitespace_nowrap()
-                                .text_ellipsis()
-                                .child(format!("{stage}… {}/{} · {name}", i + 1, job.names.len())),
-                        )
-                        .when_some(fraction, |el, f| {
-                            el.child(
-                                div()
-                                    .text_sm()
-                                    .font_medium()
-                                    .child(format!("{:.0}%", f * 100.)),
-                            )
-                        })
-                        .child(
-                            Button::new("cancel")
-                                .ghost()
-                                .small()
-                                .label(s.cancel)
-                                .on_click(move |_, _, _| {
-                                    progress.cancelled.store(true, Ordering::Relaxed)
-                                }),
-                        ),
-                )
-                .child(ProgressBar::new("progress").value(fraction.unwrap_or(0.) * 100.))
+        let bar = h_flex()
+            .flex_none()
+            .gap(px(10.))
+            .px(px(28.))
+            .py(px(12.))
+            .border_t_1()
+            .border_color(p.hairline);
+        if let Some(job) = self.job.as_ref() {
+            return bar
+                .child(self.render_progress(job, p).flex_1())
                 .into_any_element();
         }
-
-        let (label, empty) = match target {
-            Target::Encrypt => (s.encrypt, self.enc_items.is_empty()),
-            Target::Decrypt => (s.decrypt, self.dec_items.is_empty()),
-        };
-        Button::new(("run", target as usize))
-            .primary()
-            .large()
-            .w_full()
-            .label(label)
-            .disabled(empty || self.job.is_some())
-            .on_click(cx.listener(move |this, _, window, cx| match target {
-                Target::Encrypt => this.start_encrypt(window, cx),
-                Target::Decrypt => this.start_decrypt(window, cx),
-            }))
+        let empty = self.items(target).is_empty();
+        bar.child(div().flex_1())
+            .when(!empty, |el| {
+                el.child(
+                    pill(("clear", target as usize), s.clear).on_click(cx.listener(
+                        move |this, _, _, cx| {
+                            this.items_mut(target).clear();
+                            cx.notify();
+                        },
+                    )),
+                )
+            })
+            .child(
+                pill(("run", target as usize), self.primary_label(target))
+                    .primary()
+                    .glyph(match target {
+                        Target::Encrypt => Glyph::Lock,
+                        Target::Decrypt => Glyph::Unlock,
+                    })
+                    .disabled(empty)
+                    .on_click(
+                        cx.listener(move |this, _, window, cx| this.start(target, window, cx)),
+                    ),
+            )
             .into_any_element()
     }
 
-    fn render_results(&self, target: Target, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_keys(&self, p: Pal, cx: &mut Context<Self>) -> impl IntoElement {
         let s = t();
-        let theme = cx.theme();
-        let visible = self.results_target == target && !self.results.is_empty();
-        v_flex().when(visible, |el| {
-            el.gap_2()
-                .child(field_label(s.results))
-                .children(self.results.iter().enumerate().map(|(i, r)| {
-                    h_flex()
-                        .gap_3()
-                        .px_3()
-                        .py_2()
-                        .rounded(theme.radius)
-                        .border_1()
-                        .border_color(theme.border)
-                        .child(
-                            Icon::new(if r.ok {
-                                IconName::CircleCheck
-                            } else {
-                                IconName::CircleX
-                            })
-                            .text_color(if r.ok {
-                                theme.success
-                            } else {
-                                theme.danger
-                            }),
-                        )
-                        .child(
-                            v_flex()
-                                .flex_1()
-                                .min_w_0()
-                                .overflow_hidden()
-                                .child(div().text_sm().font_medium().child(r.name.clone()))
+        let mono = cx.theme().mono_font_family.clone();
+        let key_text = move |text: String| {
+            row().child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .py(px(4.))
+                    .font_family(mono.clone())
+                    .text_size(px(12.))
+                    .text_color(p.ink)
+                    .child(text),
+            )
+        };
+
+        v_flex()
+            .gap(px(22.))
+            .child(text(13., p.ink2).child(s.keys_intro))
+            .child(
+                v_flex()
+                    .gap(px(12.))
+                    .child(group(
+                        vec![
+                            row()
+                                .justify_between()
                                 .child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(if r.ok {
-                                            theme.muted_foreground
-                                        } else {
-                                            theme.danger
-                                        })
-                                        .child(r.message.clone()),
-                                ),
-                        )
-                        .when_some(r.output.clone(), |el, out| {
-                            el.child(
-                                Button::new(("reveal", i))
-                                    .ghost()
-                                    .xsmall()
-                                    .icon(IconName::ExternalLink)
-                                    .tooltip(s.show_in_folder)
-                                    .on_click(move |_, _, cx| cx.reveal_path(&out)),
-                            )
-                        })
-                }))
-        })
-    }
-
-    fn mode_tabs(
-        &self,
-        id: &'static str,
-        selected: usize,
-        labels: [&'static str; 2],
-        on_select: impl Fn(&mut Self, usize) + 'static,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
-        TabBar::new(id)
-            .segmented()
-            .selected_index(selected)
-            .on_click(cx.listener(move |this, ix: &usize, _, cx| {
-                on_select(this, *ix);
-                cx.notify();
-            }))
-            .child(Tab::new().label(labels[0]))
-            .child(Tab::new().label(labels[1]))
-    }
-
-    fn render_encrypt(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let s = t();
-        let format_ix = match self.settings.format {
-            ArchiveFormat::Zip => 0,
-            ArchiveFormat::SevenZ => 1,
-        };
-        v_flex()
-            .gap_4()
-            .child(self.render_drop_zone(Target::Encrypt, cx))
-            .child(self.render_items(Target::Encrypt, cx))
-            .child(
-                card(cx)
-                    .child(
-                        h_flex()
-                            .justify_between()
-                            .child(field_label(s.method))
-                            .child(self.mode_tabs(
-                                "enc-mode",
-                                self.enc_mode,
-                                [s.passphrase, s.public_keys],
-                                |this, ix| this.enc_mode = ix,
-                                cx,
-                            )),
-                    )
-                    .map(|el| {
-                        if self.enc_mode == 0 {
-                            el.child(Input::new(&self.enc_pass).mask_toggle())
-                                .child(Input::new(&self.enc_pass2).mask_toggle())
-                        } else {
-                            let area = self.enc_recipients.clone();
-                            el.child(Textarea::new(&self.enc_recipients)).child(
-                                h_flex().justify_end().child(
-                                    Button::new("load-recipients")
-                                        .ghost()
-                                        .small()
-                                        .icon(IconName::FileText)
-                                        .label(s.load_from_file)
-                                        .on_click(cx.listener(move |this, _, window, cx| {
-                                            this.load_text_into(area.clone(), window, cx)
+                                    v_flex()
+                                        .flex_1()
+                                        .gap(px(2.))
+                                        .child(text(13., p.ink).child(s.post_quantum))
+                                        .child(text(12., p.ink3).child(s.pq_hint)),
+                                )
+                                .child(
+                                    Switch::new("pq")
+                                        .checked(self.settings.post_quantum)
+                                        .on_change(cx.listener(|this, checked: &bool, _, cx| {
+                                            this.settings.post_quantum = *checked;
+                                            this.settings.save();
+                                            cx.notify();
                                         })),
-                                ),
-                            )
-                        }
-                    }),
-            )
-            .child(
-                card(cx)
+                                )
+                                .into_any_element(),
+                        ],
+                        p,
+                    ))
                     .child(
-                        h_flex()
-                            .justify_between()
-                            .child(field_label(s.folder_format))
-                            .child(self.mode_tabs(
-                                "format",
-                                format_ix,
-                                ["ZIP", "7z"],
-                                |this, ix| {
-                                    this.settings.format = if ix == 0 {
-                                        ArchiveFormat::Zip
-                                    } else {
-                                        ArchiveFormat::SevenZ
-                                    };
-                                    this.settings.save();
-                                },
-                                cx,
-                            )),
-                    )
-                    .child(
-                        Switch::new("armor")
-                            .checked(self.settings.armor)
-                            .label(s.armor)
-                            .on_change(cx.listener(|this, checked: &bool, _, cx| {
-                                this.settings.armor = *checked;
-                                this.settings.save();
-                                cx.notify();
-                            })),
-                    )
-                    .child(self.render_output_row(Target::Encrypt, cx)),
-            )
-            .child(self.render_action(Target::Encrypt, cx))
-            .child(self.render_results(Target::Encrypt, cx))
-    }
-
-    fn render_decrypt(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let s = t();
-        v_flex()
-            .gap_4()
-            .child(self.render_drop_zone(Target::Decrypt, cx))
-            .child(self.render_items(Target::Decrypt, cx))
-            .child(
-                card(cx)
-                    .child(
-                        h_flex()
-                            .justify_between()
-                            .child(field_label(s.method))
-                            .child(self.mode_tabs(
-                                "dec-mode",
-                                self.dec_mode,
-                                [s.passphrase, s.private_key],
-                                |this, ix| this.dec_mode = ix,
-                                cx,
-                            )),
-                    )
-                    .map(|el| {
-                        if self.dec_mode == 0 {
-                            el.child(Input::new(&self.dec_pass).mask_toggle())
-                        } else {
-                            let area = self.dec_identity.clone();
-                            el.child(Textarea::new(&self.dec_identity)).child(
-                                h_flex().justify_end().child(
-                                    Button::new("load-identity")
-                                        .ghost()
-                                        .small()
-                                        .icon(IconName::FileText)
-                                        .label(s.load_from_file)
-                                        .on_click(cx.listener(move |this, _, window, cx| {
-                                            this.load_text_into(area.clone(), window, cx)
-                                        })),
-                                ),
-                            )
-                        }
-                    }),
-            )
-            .child(
-                card(cx)
-                    .child(
-                        Switch::new("auto-extract")
-                            .checked(self.settings.auto_extract)
-                            .label(s.auto_extract)
-                            .on_change(cx.listener(|this, checked: &bool, _, cx| {
-                                this.settings.auto_extract = *checked;
-                                this.settings.save();
-                                cx.notify();
-                            })),
-                    )
-                    .child(self.render_output_row(Target::Decrypt, cx)),
-            )
-            .child(self.render_action(Target::Decrypt, cx))
-            .child(self.render_results(Target::Decrypt, cx))
-    }
-
-    fn render_keys(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let s = t();
-        let theme = cx.theme();
-        let mono = theme.mono_font_family.clone();
-        let key_box = |text: String| {
-            div()
-                .p_3()
-                .rounded(theme.radius)
-                .bg(theme.secondary)
-                .font_family(mono.clone())
-                .text_xs()
-                .child(text)
-        };
-
-        v_flex()
-            .gap_4()
-            .child(
-                card(cx)
-                    .child(
-                        div()
-                            .text_sm()
-                            .text_color(theme.muted_foreground)
-                            .child(s.keys_intro),
-                    )
-                    .child(
-                        Switch::new("pq")
-                            .checked(self.settings.post_quantum)
-                            .label(s.post_quantum)
-                            .on_change(cx.listener(|this, checked: &bool, _, cx| {
-                                this.settings.post_quantum = *checked;
-                                this.settings.save();
-                                cx.notify();
-                            })),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(theme.muted_foreground)
-                            .child(s.pq_hint),
-                    )
-                    .child(
-                        Button::new("generate")
-                            .primary()
-                            .label(s.generate)
-                            .on_click(cx.listener(|this, _, _, cx| this.generate_key(cx))),
+                        h_flex().child(
+                            pill("generate", s.generate)
+                                .primary()
+                                .glyph(Glyph::Key)
+                                .on_click(cx.listener(|this, _, _, cx| this.generate_key(cx))),
+                        ),
                     ),
             )
             .when_some(self.keypair.as_ref(), |el, kp| {
                 let public = kp.public.clone();
                 let secret = kp.secret.expose_secret().to_string();
                 let masked = format!("{}{}", &secret[..secret.len().min(20)], "•".repeat(24));
-                el.child(
-                    card(cx)
-                        .child(field_label(s.public_key))
-                        .child(key_box(public.clone()))
-                        .child(
-                            h_flex()
-                                .gap_2()
+                el.child(v_flex().child(section_label(s.public_key, p)).child(group(
+                    vec![
+                            key_text(abbreviate(&public)).into_any_element(),
+                            row()
                                 .justify_end()
+                                .gap(px(4.))
                                 .child(
-                                    Button::new("copy-pub")
-                                        .ghost()
-                                        .small()
-                                        .icon(IconName::Copy)
-                                        .label(s.copy)
+                                    pill("copy-pub", s.copy)
+                                        .plain()
+                                        .glyph(Glyph::Copy)
                                         .on_click({
                                             let public = public.clone();
                                             cx.listener(move |this, _, window, cx| {
@@ -1203,41 +2066,36 @@ impl AgeVault {
                                         }),
                                 )
                                 .child(
-                                    Button::new("use-pub")
-                                        .outline()
-                                        .small()
-                                        .label(s.use_for_encrypt)
-                                        .on_click({
-                                            let public = public.clone();
-                                            cx.listener(move |this, _, window, cx| {
-                                                append_text(
-                                                    &this.enc_recipients,
-                                                    &public,
-                                                    window,
-                                                    cx,
-                                                );
-                                                this.enc_mode = 1;
-                                                this.tab = 0;
-                                                cx.notify();
-                                            })
-                                        }),
-                                ),
-                        ),
-                )
-                .child(
-                    card(cx)
-                        .child(field_label(s.secret_key))
-                        .child(key_box(masked))
-                        .child(
-                            h_flex()
-                                .gap_2()
+                                    pill("save-pub", s.export_public)
+                                        .plain()
+                                        .glyph(Glyph::Export)
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.save_public(window, cx)
+                                        })),
+                                )
+                                .child(pill("use-pub", s.use_for_encrypt).plain().on_click({
+                                    let public = public.clone();
+                                    cx.listener(move |this, _, window, cx| {
+                                        append_text(&this.enc_recipients, &public, window, cx);
+                                        this.set_mode(Target::Encrypt, 1);
+                                        this.tab = 0;
+                                        cx.notify();
+                                    })
+                                }))
+                                .into_any_element(),
+                        ],
+                    p,
+                )))
+                .child(v_flex().child(section_label(s.secret_key, p)).child(group(
+                    vec![
+                            key_text(masked).into_any_element(),
+                            row()
                                 .justify_end()
+                                .gap(px(4.))
                                 .child(
-                                    Button::new("copy-sec")
-                                        .ghost()
-                                        .small()
-                                        .icon(IconName::Copy)
-                                        .label(s.copy)
+                                    pill("copy-sec", s.copy)
+                                        .plain()
+                                        .glyph(Glyph::Copy)
                                         .on_click({
                                             let secret = secret.clone();
                                             cx.listener(move |this, _, window, cx| {
@@ -1246,89 +2104,128 @@ impl AgeVault {
                                         }),
                                 )
                                 .child(
-                                    Button::new("save-sec")
-                                        .outline()
-                                        .small()
-                                        .label(s.save_key)
-                                        .on_click(cx.listener(|this, _, window, cx| {
-                                            this.save_key(window, cx)
+                                    pill("save-sec", s.save_key)
+                                        .plain()
+                                        .glyph(Glyph::Export)
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            // Warn first: see `render_export_warning`.
+                                            this.confirm_export = true;
+                                            cx.notify();
                                         })),
                                 )
-                                .child(
-                                    Button::new("use-sec")
-                                        .outline()
-                                        .small()
-                                        .label(s.use_for_decrypt)
-                                        .on_click({
-                                            cx.listener(move |this, _, window, cx| {
-                                                this.dec_identity.update(cx, |st, cx| {
-                                                    st.set_value(secret.clone(), window, cx)
-                                                });
-                                                this.dec_mode = 1;
-                                                this.tab = 1;
-                                                cx.notify();
-                                            })
-                                        }),
-                                ),
-                        ),
-                )
+                                .child(pill("use-sec", s.use_for_decrypt).plain().on_click(
+                                    cx.listener(move |this, _, window, cx| {
+                                        this.dec_identity.update(cx, |st, cx| {
+                                            st.set_value(secret.clone(), window, cx)
+                                        });
+                                        this.set_mode(Target::Decrypt, 1);
+                                        this.tab = 1;
+                                        cx.notify();
+                                    }),
+                                ))
+                                .into_any_element(),
+                        ],
+                    p,
+                )))
             })
     }
 }
 
 impl Render for AgeVault {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let s = t();
-        let body = match self.tab {
-            0 => self.render_encrypt(cx).into_any_element(),
-            1 => self.render_decrypt(cx).into_any_element(),
-            _ => self.render_keys(cx).into_any_element(),
+        let p = ui::pal(cx);
+        let body = if self.settings.advanced {
+            self.render_full(p, cx).into_any_element()
+        } else {
+            self.render_compact(p, cx)
         };
-        let theme = cx.theme();
         v_flex()
+            .relative()
             .size_full()
-            .bg(theme.background)
-            .text_color(theme.foreground)
-            .child(self.render_title_bar(cx))
+            .bg(p.ground)
+            .text_color(p.ink)
+            .child(self.render_title_bar(p, cx))
+            .child(div().flex_1().min_h_0().flex().flex_col().child(body))
+            .when(self.confirm_export, |el| {
+                el.child(self.render_export_warning(p, cx))
+            })
+    }
+}
+
+impl AgeVault {
+    /// Shown before the private key is exported: losing it, or letting it leak, is
+    /// the one mistake encryption cannot undo.
+    fn render_export_warning(&self, p: Pal, cx: &mut Context<Self>) -> impl IntoElement {
+        let s = t();
+        div()
+            .id("export-warning")
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full()
+            .occlude()
+            .bg(black().opacity(if p.dark { 0.55 } else { 0.32 }))
+            .flex()
+            .items_center()
+            .justify_center()
             .child(
-                div()
-                    .id("scroll")
-                    .flex_1()
-                    .min_h_0()
-                    .overflow_y_scroll()
+                v_flex()
+                    .w(px(380.))
+                    .items_center()
+                    .gap(px(12.))
+                    .px(px(24.))
+                    .pt(px(26.))
+                    .pb(px(20.))
+                    .rounded(px(16.))
+                    .bg(p.group)
+                    .border_1()
+                    .border_color(p.hairline)
+                    .shadow_lg()
                     .child(
-                        h_flex().w_full().justify_center().child(
-                            v_flex()
-                                .w_full()
-                                .max_w(px(760.))
-                                .px_6()
-                                .py_5()
-                                .gap_5()
-                                .child(
-                                    h_flex()
-                                        .justify_between()
-                                        .gap_4()
-                                        .child(
-                                            div()
-                                                .text_sm()
-                                                .text_color(cx.theme().muted_foreground)
-                                                .child(s.tagline),
-                                        )
-                                        .child(
-                                            TabBar::new("main-tabs")
-                                                .segmented()
-                                                .selected_index(self.tab)
-                                                .on_click(cx.listener(|this, ix: &usize, _, cx| {
-                                                    this.tab = *ix;
-                                                    cx.notify();
-                                                }))
-                                                .child(Tab::new().label(s.tab_encrypt))
-                                                .child(Tab::new().label(s.tab_decrypt))
-                                                .child(Tab::new().label(s.tab_keys)),
-                                        ),
-                                )
-                                .child(body),
-                        ),
+                        div()
+                            .size(px(60.))
+                            .rounded_full()
+                            .bg(p.warning.opacity(0.14))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(Glyph::Warning.icon().size(px(32.)).text_color(p.warning)),
+                    )
+                    .child(
+                        text(16., p.ink)
+                            .mt(px(2.))
+                            .font_weight(FontWeight::BOLD)
+                            .text_center()
+                            .child(s.warn_title),
+                    )
+                    .child(
+                        text(13., p.ink2)
+                            .text_center()
+                            .line_height(relative(1.5))
+                            .child(s.warn_body),
+                    )
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .mt(px(8.))
+                            .gap(px(10.))
+                            .child(pill("warn-cancel", s.cancel).large().grow().on_click(
+                                cx.listener(|this, _, _, cx| {
+                                    this.confirm_export = false;
+                                    cx.notify();
+                                }),
+                            ))
+                            .child(
+                                pill("warn-ok", s.warn_ok)
+                                    .primary()
+                                    .large()
+                                    .grow()
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.confirm_export = false;
+                                        this.save_key(window, cx);
+                                        cx.notify();
+                                    })),
+                            ),
                     ),
             )
     }
