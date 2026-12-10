@@ -1,0 +1,17 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="860" height="220" viewBox="0 0 860 220" role="img" aria-label="岁密匣 AgeVault：基于 age 的文件与文件夹加密工具">
+  <title>岁密匣 AgeVault：基于 age 的文件与文件夹加密工具</title>
+  <defs><linearGradient id="card" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#FFFFFF"/><stop offset="1" stop-color="#F5F5F7"/></linearGradient></defs>
+  <rect x="0.5" y="0.5" width="859" height="219" rx="28" fill="url(#card)" stroke="#E5E5EA"/>
+  <defs><radialGradient id="glow" cx="0.5" cy="0.5" r="0.5"><stop offset="0" stop-color="#0A84FF" stop-opacity="0.16"/><stop offset="1" stop-color="#0A84FF" stop-opacity="0"/></radialGradient></defs>
+  <circle cx="121" cy="110" r="104" fill="url(#glow)"/>
+  <g transform="translate(55 44) scale(1.03125)">
+    <rect width="128" height="128" rx="29" fill="#1D1D1F"/>
+    <rect x="0.5" y="0.5" width="127" height="127" rx="28.5" fill="none" stroke="#FFFFFF" stroke-opacity="0.12"/>
+    <path d="M46 60v-9a18 18 0 0 1 36 0v9" fill="none" stroke="#F5F5F7" stroke-width="8" stroke-linecap="round"/>
+    <rect x="34" y="56" width="60" height="44" rx="12" fill="#F5F5F7"/>
+    <circle cx="64" cy="74" r="6" fill="#0A84FF"/>
+    <path d="M64 79v8" stroke="#0A84FF" stroke-width="5" stroke-linecap="round"/>
+  </g>
+  <text x="227" y="120" font-family="'PingFang SC', 'Microsoft YaHei UI', 'Microsoft YaHei', 'Noto Sans CJK SC', 'Source Han Sans SC', sans-serif" font-size="84" font-weight="700" letter-spacing="6" fill="#1D1D1F">岁密匣<tspan dx="14" font-family="'Segoe UI Variable Display', 'Segoe UI', -apple-system, 'SF Pro Display', 'Helvetica Neue', Inter, Arial, sans-serif" font-size="32" font-weight="600" letter-spacing="0" fill="#6E6E73">AgeVault</tspan></text>
+  <text x="230" y="168" font-family="'PingFang SC', 'Microsoft YaHei UI', 'Microsoft YaHei', 'Noto Sans CJK SC', 'Source Han Sans SC', sans-serif" font-size="25" font-weight="400" letter-spacing="1" fill="#6E6E73">简洁、现代的文件与文件夹加密工具，基于 <tspan font-family="'Segoe UI Variable Display', 'Segoe UI', -apple-system, 'SF Pro Display', 'Helvetica Neue', Inter, Arial, sans-serif" fill="#0071E3" font-weight="600">age</tspan></text>
+</svg>

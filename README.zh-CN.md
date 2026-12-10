@@ -1,10 +1,58 @@
-# AgeVault
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/brand/header-zh-dark.svg">
+    <img alt="岁密匣 AgeVault：简洁、现代的文件与文件夹加密工具，基于 age" width="640" src="assets/brand/header-zh-light.svg">
+  </picture>
+</p>
 
-一款现代、快速、支持多语言的桌面加密工具，基于 [age](https://age-encryption.org) 加密文件和文件夹。
+<p align="center">
+  <a href="https://github.com/Karllzy/AgeVault/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/Karllzy/AgeVault/actions/workflows/ci.yml/badge.svg"></a>
+  <a href="LICENSE"><img alt="许可证：MIT" src="https://img.shields.io/badge/%E8%AE%B8%E5%8F%AF%E8%AF%81-MIT-0071E3"></a>
+  <img alt="平台：Windows、macOS、Linux" src="https://img.shields.io/badge/%E5%B9%B3%E5%8F%B0-Windows%20%7C%20macOS%20%7C%20Linux-6E6E73">
+  <img alt="使用 Rust 编写" src="https://img.shields.io/badge/Rust-2024-1D1D1F?logo=rust">
+</p>
+
+<p align="center">
+  <a href="#下载">下载</a> ·
+  <a href="#从源码构建">从源码构建</a> ·
+  <a href="#文件夹加密的工作方式">工作方式</a> ·
+  <a href="README.md">English</a>
+</p>
+
+<p align="center">一款现代、快速、支持多语言的桌面加密工具，基于 <a href="https://age-encryption.org">age</a> 加密文件和文件夹。</p>
+
+<p align="center">
+  <img src="docs/screenshots/ready-zh.png" width="560" alt="岁密匣的简洁窗口：使用建议的强密码加密一个文件夹和两个文件">
+</p>
 
 使用 Rust 编写，界面采用 [GPUI](https://www.gpui.rs)（Zed 编辑器背后的 GPU 加速 UI 框架）和 [gpui-kit](https://gpui-kit.com)。加密使用官方 [`age`](https://crates.io/crates/age) Rust 库，生成的文件与 `age`、`rage` 等工具完全兼容。
 
-[English](README.md)
+**岁密匣**这个名字里，「岁」取自 age（年岁），「密匣」是收藏秘密的小匣子。
+
+## 截图
+
+<table>
+  <tr>
+    <td width="50%"><img src="docs/screenshots/drop-zh.png" alt="空白的简洁窗口：拖入文件即加密，拖入 .age 文件即解密"></td>
+    <td width="50%"><img src="docs/screenshots/public-key-zh.png" alt="深色主题下的公钥加密"></td>
+  </tr>
+  <tr>
+    <td align="center"><b>拖入即用</b>：一个窗口，一个拖放区域。</td>
+    <td align="center"><b>密码或公钥</b>：自动记住上次使用的公钥。</td>
+  </tr>
+  <tr>
+    <td colspan="2"><img src="docs/screenshots/full-view-zh.png" alt="带侧边栏的完整视图，显示待加密项目和最近任务"></td>
+  </tr>
+  <tr>
+    <td colspan="2" align="center"><b>完整视图</b>：侧边栏包含加密、解密、密钥和最近完成的任务。</td>
+  </tr>
+  <tr>
+    <td colspan="2"><img src="docs/screenshots/keys-warning-zh.png" alt="导出私钥前的安全提示"></td>
+  </tr>
+  <tr>
+    <td colspan="2" align="center"><b>可分发的密钥</b>：导出公钥分享给他人；导出私钥前会先提醒你妥善保管。</td>
+  </tr>
+</table>
 
 ## 功能
 

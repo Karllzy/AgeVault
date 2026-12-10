@@ -814,7 +814,7 @@ impl AgeVault {
                     h_flex().gap(px(8.)).child(ui::app_icon(px(16.))).child(
                         text(12., p.ink2)
                             .font_weight(FontWeight::SEMIBOLD)
-                            .child("AgeVault"),
+                            .child(s.app_name),
                     ),
                 )
                 .child(

@@ -1,10 +1,58 @@
-# AgeVault
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/brand/header-en-dark.svg">
+    <img alt="AgeVault (岁密匣): simple, modern file and folder encryption with age" width="640" src="assets/brand/header-en-light.svg">
+  </picture>
+</p>
 
-A modern, fast, multilingual desktop app for encrypting files and folders with [age](https://age-encryption.org).
+<p align="center">
+  <a href="https://github.com/Karllzy/AgeVault/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/Karllzy/AgeVault/actions/workflows/ci.yml/badge.svg"></a>
+  <a href="LICENSE"><img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-0071E3"></a>
+  <img alt="Platforms: Windows, macOS, Linux" src="https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-6E6E73">
+  <img alt="Written in Rust" src="https://img.shields.io/badge/Rust-2024-1D1D1F?logo=rust">
+</p>
+
+<p align="center">
+  <a href="#download">Download</a> ·
+  <a href="#build-from-source">Build from source</a> ·
+  <a href="#how-folder-encryption-works">How it works</a> ·
+  <a href="README.zh-CN.md">简体中文</a>
+</p>
+
+<p align="center">A modern, fast, multilingual desktop app for encrypting files and folders with <a href="https://age-encryption.org">age</a>.</p>
+
+<p align="center">
+  <img src="docs/screenshots/ready-en.png" width="560" alt="AgeVault's compact window, ready to encrypt a folder and two files with a suggested passphrase">
+</p>
 
 Built in Rust with [GPUI](https://www.gpui.rs) (the GPU-accelerated UI framework behind the Zed editor) and [gpui-kit](https://gpui-kit.com). Encryption uses the official [`age`](https://crates.io/crates/age) Rust library, so files are fully compatible with `age`, `rage` and other age tools.
 
-[简体中文说明](README.zh-CN.md)
+Its Chinese name, **岁密匣** (suì mì xiá), reads as "the secret casket of age": 岁 is a play on *age*, and 密匣 is a small box for keeping secrets.
+
+## Screenshots
+
+<table>
+  <tr>
+    <td width="50%"><img src="docs/screenshots/drop-en.png" alt="Empty compact window: drop files to encrypt, or .age files to decrypt"></td>
+    <td width="50%"><img src="docs/screenshots/public-key-en.png" alt="Encrypting with public keys, in the dark theme"></td>
+  </tr>
+  <tr>
+    <td align="center"><b>Drop to seal or open.</b> One window, one drop target.</td>
+    <td align="center"><b>Passphrase or public keys.</b> The last keys used are remembered.</td>
+  </tr>
+  <tr>
+    <td colspan="2"><img src="docs/screenshots/full-view-en.png" alt="Full view with sidebar, queued items and recent tasks"></td>
+  </tr>
+  <tr>
+    <td colspan="2" align="center"><b>Full view.</b> A sidebar with Encrypt, Decrypt, Keys and your recent tasks.</td>
+  </tr>
+  <tr>
+    <td colspan="2"><img src="docs/screenshots/keys-warning-en.png" alt="Keys page asking for confirmation before exporting the private key"></td>
+  </tr>
+  <tr>
+    <td colspan="2" align="center"><b>Keys you can hand out.</b> Export the public key to share; exporting the private key asks first.</td>
+  </tr>
+</table>
 
 ## Features
 

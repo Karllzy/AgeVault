@@ -181,6 +181,8 @@ pub struct Strings {
     pub warn_title: &'static str,
     pub warn_body: &'static str,
     pub warn_ok: &'static str,
+    /// The app's name in this language, shown in the title bar.
+    pub app_name: &'static str,
 }
 
 pub const EN: Strings = Strings {
@@ -273,6 +275,7 @@ pub const EN: Strings = Strings {
     warn_title: "Keep your private key safe",
     warn_body: "Your private key is the only way to open files encrypted to its public key. If you lose it, those files can never be decrypted. If anyone else gets it, they can decrypt every one of them, and the files are no longer safe. Store it somewhere secure and never send it to anyone.",
     warn_ok: "I understand, export",
+    app_name: "AgeVault",
 };
 
 pub const ZH_HANS: Strings = Strings {
@@ -365,6 +368,7 @@ pub const ZH_HANS: Strings = Strings {
     warn_title: "请严密保护你的私钥",
     warn_body: "私钥是解密的唯一凭证。一旦丢失，用对应公钥加密过的文件将永远无法解密；一旦泄露，任何拿到它的人都能解密这些文件，它们的安全也就无从保证。请将它存放在安全的位置，切勿发送给他人。",
     warn_ok: "我已了解，继续导出",
+    app_name: "岁密匣",
 };
 
 pub const ZH_HANT: Strings = Strings {
@@ -457,6 +461,7 @@ pub const ZH_HANT: Strings = Strings {
     warn_title: "請嚴密保護你的私鑰",
     warn_body: "私鑰是解密的唯一憑證。一旦遺失，以對應公鑰加密過的檔案將永遠無法解密；一旦外洩，任何取得它的人都能解密這些檔案，其安全也就無從保證。請將它存放在安全的位置，切勿傳送給他人。",
     warn_ok: "我已了解，繼續匯出",
+    app_name: "歲密匣",
 };
 
 pub const JA: Strings = Strings {
@@ -549,6 +554,7 @@ pub const JA: Strings = Strings {
     warn_title: "秘密鍵は厳重に保管してください",
     warn_body: "秘密鍵は、対応する公開鍵で暗号化したファイルを開く唯一の手段です。紛失すると、それらのファイルは二度と復号できません。漏えいすると、入手した人は誰でもそれらを復号でき、ファイルの安全は保証できなくなります。安全な場所に保管し、決して他人に送らないでください。",
     warn_ok: "理解しました。書き出す",
+    app_name: "AgeVault",
 };
 
 pub const FR: Strings = Strings {
@@ -641,6 +647,7 @@ pub const FR: Strings = Strings {
     warn_title: "Protégez votre clé privée",
     warn_body: "Votre clé privée est le seul moyen d’ouvrir les fichiers chiffrés pour sa clé publique. Si vous la perdez, ces fichiers ne pourront plus jamais être déchiffrés. Si quelqu’un d’autre l’obtient, il pourra tous les déchiffrer et ils ne seront plus en sécurité. Conservez-la en lieu sûr et ne l’envoyez à personne.",
     warn_ok: "J’ai compris, exporter",
+    app_name: "AgeVault",
 };
 
 #[cfg(test)]
