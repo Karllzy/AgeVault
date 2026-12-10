@@ -1,0 +1,94 @@
+# AgeVault
+
+A modern, fast, multilingual desktop app for encrypting files and folders with [age](https://age-encryption.org).
+
+Built in Rust with [GPUI](https://www.gpui.rs) (the GPU-accelerated UI framework behind the Zed editor) and [gpui-kit](https://gpui-kit.com). Encryption uses the official [`age`](https://crates.io/crates/age) Rust library, so files are fully compatible with `age`, `rage` and other age tools.
+
+[简体中文说明](README.zh-CN.md)
+
+## Features
+
+- **Encrypt folders.** Drop in a folder and AgeVault packs it into a single **ZIP** or **7z** archive, then encrypts it to `name.zip.age` / `name.7z.age`. When you decrypt, the folder is unpacked again automatically.
+- **Passphrase or public keys.** Encrypt with a passphrase (scrypt), or to any number of recipients: post-quantum `age1pq1…`, classic `age1…`, or `ssh-ed25519` / `ssh-rsa` public keys.
+- **Key generation.** Create post-quantum (ML-KEM-768 + X25519) or classic X25519 key pairs. Copy them, or save the private key in the same format `age-keygen` writes.
+- **Batch processing.** Drag and drop any number of files and folders. Each is processed separately, with a progress bar and a cancel button.
+- **ASCII armor.** Optional PEM-style text output. Armored files are detected automatically on decryption.
+- **Safe by default.** Output is written to a temporary file and only moved into place when complete, so a wrong key or a tampered file never leaves partial plaintext behind. Existing files are never overwritten: AgeVault picks a free name such as `photos (1)`. Archive entries that try to escape the output folder are rejected.
+- **5 languages.** English, 简体中文, 繁體中文, 日本語 and Français. The system language is picked automatically, and you can switch any time.
+- **Light and dark themes.** Follows the system appearance until you choose a theme.
+- **Small native binary.** No Electron and no web view.
+
+## Download
+
+Prebuilt binaries for Windows, macOS and Linux are attached to each [GitHub release](../../releases). CI builds every push; the files are under *Actions → artifacts*.
+
+## Build from source
+
+Requirements:
+
+- Rust (stable, 1.87 or newer): <https://rustup.rs>
+- **Windows:** Visual Studio Build Tools with the "Desktop development with C++" workload, including the Windows SDK
+- **macOS:** Xcode command-line tools
+- **Linux:** `libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libfontconfig-dev libx11-xcb-dev libxcb1-dev libvulkan-dev`
+
+```sh
+git clone https://github.com/<you>/agevault.git
+cd agevault
+cargo run --release     # build and start
+cargo test              # run the encryption / archive tests
+```
+
+The release binary is written to `target/release/agevault(.exe)`.
+
+## How folder encryption works
+
+| You encrypt            | You get               | Decrypting gives you                     |
+| ---------------------- | --------------------- | ---------------------------------------- |
+| `report.pdf`           | `report.pdf.age`      | `report.pdf`                             |
+| `photos/` (ZIP chosen) | `photos.zip.age`      | `photos/` (unpacked automatically)       |
+| `photos/` (7z chosen)  | `photos.7z.age`       | `photos/` (unpacked automatically)       |
+
+The `.zip.age` / `.7z.age` files are ordinary age files. Anyone can decrypt them with the `age` command-line tool and unpack the archive with any zip / 7-Zip program:
+
+```sh
+age -d -o photos.zip photos.zip.age && unzip photos.zip -d photos
+```
+
+Turn off **Unpack folders automatically** on the Decrypt tab to keep the decrypted archive as a file.
+
+> **Note:** while a folder is being packed or unpacked, a temporary plaintext archive exists in the output folder. It is deleted as soon as the operation finishes. If that matters for your threat model, choose an output folder on an encrypted drive.
+
+## Project layout
+
+```
+src/
+  main.rs      app start-up, window, theme
+  app.rs       the user interface (GPUI view)
+  jobs.rs      encrypt / decrypt files and folders, progress, safe output
+  crypto.rs    age recipients, identities, key generation
+  archive.rs   ZIP / 7z packing and unpacking
+  i18n.rs      translations (compile-time checked: a missing string is a build error)
+  settings.rs  preferences saved in the user config folder
+```
+
+### Adding a language
+
+1. Add a variant to `Lang` in `src/i18n.rs` and list it in `Lang::ALL`.
+2. Copy the `EN` constant, translate it, and return it from `Lang::strings`.
+3. Add the language's native name to `native_name` and its locale code to `from_locale`.
+
+The compiler will flag any string you forgot.
+
+## Settings
+
+Preferences (language, theme, archive format, armor and so on) are stored in:
+
+- Windows: `%APPDATA%\AgeVault\settings.json`
+- macOS: `~/Library/Application Support/AgeVault/settings.json`
+- Linux: `~/.config/AgeVault/settings.json`
+
+Keys and passphrases are **never** saved.
+
+## License
+
+MIT. See [LICENSE](LICENSE).
