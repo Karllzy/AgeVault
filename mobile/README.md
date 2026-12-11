@@ -1,17 +1,32 @@
-# agevault
+# AgeVault mobile
 
-A new Flutter project.
+The Android and iOS app, in Flutter. Encryption runs in Rust: `rust/` wraps the shared
+`agevault-core` crate and is bridged to Dart with flutter_rust_bridge.
 
-## Getting Started
+## Screens
 
-This project is a starting point for a Flutter application.
+- **Encrypt**: add files, then encrypt each one, or pack them into one ZIP / 7z archive
+  first. Passphrase (with Suggest and a strength meter) or public keys.
+- **Decrypt**: add `.age` files; passphrase or private key (pasted or loaded from a file).
+- **Keys**: generate a post-quantum or X25519 key pair, share the public key, export the
+  private key after a warning, or hand either one to the other tabs.
 
-A few resources to get you started if this is your first Flutter project:
+Results are shared through the system share sheet or saved with the system save dialog.
 
-- [Learn Flutter](https://docs.flutter.dev/get-started/learn-flutter)
-- [Write your first Flutter app](https://docs.flutter.dev/get-started/codelab)
-- [Flutter learning resources](https://docs.flutter.dev/reference/learning-resources)
+## How files are handled
 
-For help getting started with Flutter development, view the
-[online documentation](https://docs.flutter.dev/), which offers tutorials,
-samples, guidance on mobile development, and a full API reference.
+On Android the file picker returns `content://` URIs, which Rust cannot open, so every
+picked file is copied into the app's cache (`lib/files.dart`). Output goes to the cache
+too. The cache workspace is emptied each time the app starts. Like the desktop app, the app
+remembers the key mode and the last public keys that worked, never passphrases or private
+keys.
+
+## Develop
+
+```sh
+flutter run                                  # on a device or emulator
+flutter test integration_test -d <device>    # Rust core round trips on the device
+flutter_rust_bridge_codegen generate         # after changing rust/src/api
+```
+
+Languages: English and 简体中文, picked from the system locale (`lib/strings.dart`).

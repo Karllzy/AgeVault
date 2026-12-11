@@ -1,97 +1,71 @@
-import 'dart:io';
-
 import 'package:material_ui/material_ui.dart';
-import 'package:agevault/src/rust/api/vault.dart';
-import 'package:agevault/src/rust/frb_generated.dart';
+
+import 'files.dart';
+import 'screens/decrypt_screen.dart';
+import 'screens/encrypt_screen.dart';
+import 'screens/keys_screen.dart';
+import 'src/rust/frb_generated.dart';
+import 'state.dart';
+import 'strings.dart';
+import 'theme.dart';
 
 Future<void> main() async {
+  WidgetsFlutterBinding.ensureInitialized();
   await RustLib.init();
+  await Future.wait([Workspace.init(), AppState.init()]);
   runApp(const AgeVaultApp());
 }
 
-/// Placeholder until the real screens land: runs a round trip through the Rust core
-/// on the device and shows (and logs) the result.
 class AgeVaultApp extends StatelessWidget {
   const AgeVaultApp({super.key});
 
   @override
   Widget build(BuildContext context) {
     return MaterialApp(
-      title: 'AgeVault',
-      home: Scaffold(
-        body: Center(
-          child: FutureBuilder<String>(
-            future: selfCheck(),
-            builder: (context, snap) => Text(
-              snap.data ?? (snap.hasError ? 'FAILED: ${snap.error}' : 'Checking…'),
-              textAlign: TextAlign.center,
-            ),
-          ),
-        ),
-      ),
+      title: S.current.appName,
+      debugShowCheckedModeBanner: false,
+      theme: buildTheme(Brightness.light),
+      darkTheme: buildTheme(Brightness.dark),
+      home: const Home(),
     );
   }
 }
 
-Future<String> selfCheck() async {
-  final lines = <String>[];
-  void check(bool ok, String what) {
-    lines.add('${ok ? 'PASS' : 'FAIL'} $what');
-    debugPrint('AGEVAULT_SELFCHECK ${ok ? 'PASS' : 'FAIL'} $what');
+class Home extends StatelessWidget {
+  const Home({super.key});
+
+  @override
+  Widget build(BuildContext context) {
+    final s = S.current;
+    return ValueListenableBuilder(
+      valueListenable: AppState.tab,
+      builder: (context, tab, _) => Scaffold(
+        body: IndexedStack(index: tab, children: const [EncryptScreen(), DecryptScreen(), KeysScreen()]),
+        bottomNavigationBar: NavigationBar(
+          selectedIndex: tab,
+          onDestinationSelected: (i) {
+            FocusScope.of(context).unfocus();
+            AppState.tab.value = i;
+          },
+          destinations: [
+            NavigationDestination(
+              icon: const Icon(Icons.lock_outline),
+              selectedIcon: const Icon(Icons.lock),
+              label: s.tabEncrypt,
+            ),
+            NavigationDestination(
+              icon: const Icon(Icons.lock_open_outlined),
+              selectedIcon: const Icon(Icons.lock_open),
+              label: s.tabDecrypt,
+            ),
+            NavigationDestination(
+              icon: const Icon(Icons.key_outlined),
+              selectedIcon: const Icon(Icons.key),
+              label: s.tabKeys,
+            ),
+          ],
+        ),
+      ),
+    );
   }
-
-  final pass = suggestPassphrase();
-  check(pass.length == 23 && passphraseStrength(pass: pass) == 3, 'suggest $pass');
-
-  final root = await Directory.systemTemp.createTemp('agevault');
-  final src = File('${root.path}/note.txt')..writeAsStringSync('hello from the phone');
-  final folder = Directory('${root.path}/Photos')..createSync();
-  File('${folder.path}/a.txt').writeAsStringSync('A');
-  final sealed = Directory('${root.path}/sealed')..createSync();
-  final opened = Directory('${root.path}/opened')..createSync();
-
-  final enc = await encrypt(
-    job: Job(),
-    inputs: [src.path, folder.path],
-    with_: const EncryptWith.passphrase('correct horse'),
-    format: FolderFormat.sevenZ,
-    outputDir: sealed.path,
-  );
-  check(enc.every((r) => r.error == null), 'encrypt file + folder: ${enc.map((r) => r.output?.split('/').last ?? r.message).join(', ')}');
-
-  final wrong = await decrypt(
-    job: Job(),
-    inputs: [enc.first.output!],
-    with_: const DecryptWith.passphrase('wrong'),
-    outputDir: opened.path,
-  );
-  check(wrong.single.error == ItemError.wrongKey, 'wrong passphrase rejected');
-
-  final dec = await decrypt(
-    job: Job(),
-    inputs: enc.map((r) => r.output!).toList(),
-    with_: const DecryptWith.passphrase('correct horse'),
-    outputDir: opened.path,
-  );
-  check(File(dec[0].output!).readAsStringSync() == 'hello from the phone', 'file round trip');
-  check(dec[1].isDir && File('${dec[1].output}/a.txt').readAsStringSync() == 'A', 'folder (7z) round trip');
-
-  final key = generateKey(postQuantum: true, created: 'selfcheck');
-  final sealedPk = await encrypt(
-    job: Job(),
-    inputs: [src.path],
-    with_: EncryptWith.recipients(key.publicKey),
-    format: FolderFormat.zip,
-    outputDir: '${root.path}/pk',
-  );
-  final openedPk = await decrypt(
-    job: Job(),
-    inputs: [sealedPk.single.output!],
-    with_: DecryptWith.identity(key.identityFile),
-    outputDir: '${root.path}/pk-open',
-  );
-  check(File(openedPk.single.output!).readAsStringSync() == 'hello from the phone', 'post-quantum public key round trip');
-
-  root.deleteSync(recursive: true);
-  return lines.join('\n');
 }
