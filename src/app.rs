@@ -17,14 +17,15 @@ use gpui_kit::component::{
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
-use crate::archive::ArchiveFormat;
-use crate::crypto::{self, DecryptKey, EncryptKey, KeyPair};
 use crate::i18n::{self, Lang, t};
-use crate::jobs::{self, DecryptHint, DecryptOptions, EncryptOptions, Outcome, Stage};
 use crate::settings::{HistoryEntry, Settings};
 use crate::ui::{
     self, Glyph, Pal, chip, group, icon_btn, labeled_row, pill, row, section_label, segmented,
 };
+use agevault_core::archive::ArchiveFormat;
+use agevault_core::crypto::{self, DecryptKey, EncryptKey, KeyPair};
+use agevault_core::jobs::{self, DecryptHint, DecryptOptions, EncryptOptions, Outcome, Stage};
+use agevault_core::passphrase;
 
 /// Window sizes of the two layouts.
 pub const COMPACT_SIZE: (f32, f32) = (580., 620.);
@@ -289,7 +290,7 @@ impl AgeVault {
     }
 
     fn suggest(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let pass = ui::suggest_passphrase();
+        let pass = passphrase::suggest_passphrase();
         for input in [&self.enc_pass, &self.enc_pass2] {
             input.update(cx, |st, cx| {
                 st.set_value(pass.clone(), window, cx);
@@ -1004,7 +1005,7 @@ impl AgeVault {
     fn render_strength(&self, p: Pal, cx: &App) -> impl IntoElement {
         let s = t();
         let pass = self.enc_pass.read(cx).value();
-        let level = ui::strength(&pass);
+        let level = passphrase::strength(&pass);
         let color = match level {
             Some(0) => p.danger,
             Some(1) => p.warning,

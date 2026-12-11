@@ -5,8 +5,8 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
-use crate::archive::ArchiveFormat;
 use crate::i18n::Lang;
+use agevault_core::archive::ArchiveFormat;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
