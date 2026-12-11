@@ -653,7 +653,7 @@ pub const JA: Strings = Strings {
     use_key: "使う",
     delete_key: "この鍵を削除",
     delete_title: "この鍵ペアを削除しますか？",
-    delete_body: "この鍵で暗号化したファイルは AgeVault で開けなくなります。秘密鍵のバックアップがなければ、二度と開けません。",
+    delete_body: "この鍵で暗号化したファイルは歳密匣で開けなくなります。秘密鍵のバックアップがなければ、二度と開けません。",
     delete: "削除",
     backup_title: "秘密鍵をバックアップしてください",
     backup_body: "これらのファイルは鍵 {} で開きますが、その秘密鍵はまだバックアップされていません。コンピューターを失ったり再インストールしたりすると、開けなくなります。",
@@ -666,7 +666,7 @@ pub const JA: Strings = Strings {
     keys_unreadable: "保存した鍵のうち {} 件をシステムの資格情報ストアから読み込めませんでした。鍵は保持され、読み込めるようになると再び表示されます。",
     kind_pq: "耐量子鍵",
     kind_x25519: "従来の X25519 鍵",
-    app_name: "AgeVault",
+    app_name: "歳密匣",
 };
 
 pub const FR: Strings = Strings {

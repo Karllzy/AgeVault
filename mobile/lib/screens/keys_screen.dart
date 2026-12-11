@@ -197,7 +197,7 @@ class _CurrentKey extends StatelessWidget {
               ),
               const SizedBox(width: 12),
               SizedBox(
-                width: 104,
+                width: 120,
                 child: Pill(
                   label: k.backedUp ? s.export : s.backUp,
                   height: 40,
