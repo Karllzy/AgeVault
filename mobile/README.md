@@ -5,13 +5,21 @@ The Android and iOS app, in Flutter. Encryption runs in Rust: `rust/` wraps the 
 
 ## Screens
 
-- **Encrypt**: add files, then encrypt each one, or pack them into one ZIP / 7z archive
-  first. Passphrase (with Suggest and a strength meter) or public keys.
-- **Decrypt**: add `.age` files; passphrase or private key (pasted or loaded from a file).
-- **Keys**: generate a post-quantum or X25519 key pair, share the public key, export the
-  private key after a warning, or hand either one to the other tabs.
+Three tabs, Vault / Keys / Settings, following the mobile design canvas:
 
-Results are shared through the system share sheet or saved with the system save dialog.
+- **Vault**: Choose Files or Choose Folder. `.age` files open the Decrypt page, anything
+  else the Encrypt page. Recent lists this session's batches (kept in memory only).
+- **Encrypt**: passphrase (Suggest copies it to the clipboard; strength meter) or public
+  keys (Paste, From file, My key). Options: pack everything into one archive, and the
+  folder format (ZIP / 7z).
+- **Decrypt**: passphrase or private key (Paste, From file, My key).
+- **Done**: the results, then Save to Files… (one file through the system save dialog,
+  several or a folder into a folder you pick) or Share….
+- **Keys**: generate a post-quantum or X25519 key pair; share, copy or export the public
+  key; export the private key after a warning.
+- **Settings**: appearance (system / light / dark) and language.
+
+The widgets these screens share are in `lib/ui.dart`, the colours in `lib/theme.dart`.
 
 On Android, AgeVault also takes files from other apps, through Share or Open with:
 `.age` files land on Decrypt, anything else on Encrypt, and shared text is read as
@@ -23,8 +31,9 @@ workspace.
 ## How files are handled
 
 On Android the file picker returns `content://` URIs, which Rust cannot open, so every
-picked file is copied into the app's cache (`lib/files.dart`). Output goes to the cache
-too. The cache workspace is emptied each time the app starts. Like the desktop app, the app
+picked file is copied into the app's cache (`lib/files.dart`). A picked folder comes back
+as a document tree URI: `FileBridge.kt` copies the tree into the cache, and saves output
+into a picked tree the same way. Output goes to the cache too. The cache workspace is emptied each time the app starts. Like the desktop app, the app
 remembers the key mode and the last public keys that worked, never passphrases or private
 keys.
 
@@ -36,4 +45,4 @@ flutter test integration_test -d <device>    # Rust core round trips on the devi
 flutter_rust_bridge_codegen generate         # after changing rust/src/api
 ```
 
-Languages: English and 简体中文, picked from the system locale (`lib/strings.dart`).
+Languages: English and 简体中文, from the system locale or picked in Settings (`lib/strings.dart`).

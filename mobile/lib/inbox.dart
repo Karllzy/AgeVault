@@ -48,11 +48,9 @@ class Inbox {
     ];
     if (plain.isNotEmpty) {
       AppState.toEncrypt.value = [...AppState.toEncrypt.value, ...plain];
-      AppState.tab.value = 0;
     }
     if (age.isNotEmpty) {
       AppState.toDecrypt.value = [...AppState.toDecrypt.value, ...age];
-      AppState.tab.value = 1;
     }
 
     final failed = (got['failed'] as num?)?.toInt() ?? 0;
@@ -71,15 +69,8 @@ class Inbox {
       keys = const [];
     }
     if (keys.isEmpty) return _say(s.sharedNotKey);
-    final cur = AppState.recipients.text.trim();
-    final have = cur.split(RegExp(r'\s+')).toSet();
-    final add = [
-      for (final k in keys)
-        if (!have.contains(k)) k,
-    ];
-    if (add.isNotEmpty) AppState.recipients.text = [if (cur.isNotEmpty) cur, ...add].join('\n');
+    AppState.addRecipients(keys);
     AppState.encryptByKey.value = true;
-    AppState.tab.value = 0;
     _say(s.sharedKeys.replaceAll('{n}', '${keys.length}'));
   }
 

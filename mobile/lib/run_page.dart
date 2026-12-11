@@ -1,21 +1,42 @@
 import 'dart:async';
-import 'dart:io';
 
 import 'package:material_ui/material_ui.dart';
 
 import 'files.dart';
 import 'src/rust/api/vault.dart';
+import 'state.dart';
 import 'strings.dart';
 import 'theme.dart';
-import 'widgets.dart';
+import 'ui.dart';
 
-/// Runs one batch: shows progress with a Cancel button, then the results, each of which
-/// can be shared or saved. Pops with the results.
+/// Runs one batch: shows progress with a Cancel button, then the Done page, where the
+/// results are saved or shared. Pops with true to go back to the Vault, or false to go
+/// back to the form (after a failure, to try again).
+///
+/// [RunPage.view] shows the Done page of a batch that already ran, from Recent.
 class RunPage extends StatefulWidget {
-  const RunPage({super.key, required this.title, required this.names, required this.start});
-  final String title;
+  const RunPage({
+    super.key,
+    required this.encrypt,
+    required this.names,
+    required Future<List<ItemResult>> Function(Job job) this.start,
+    this.recipients = 0,
+    this.packedAs,
+  }) : batch = null;
+
+  RunPage.view(Batch this.batch, {super.key})
+    : encrypt = batch.encrypt,
+      names = batch.names,
+      start = null,
+      recipients = batch.recipients,
+      packedAs = batch.packedAs;
+
+  final bool encrypt;
   final List<String> names;
-  final Future<List<ItemResult>> Function(Job job) start;
+  final Future<List<ItemResult>> Function(Job job)? start;
+  final int recipients;
+  final String? packedAs;
+  final Batch? batch;
 
   @override
   State<RunPage> createState() => _RunPageState();
@@ -23,29 +44,46 @@ class RunPage extends StatefulWidget {
 
 class _RunPageState extends State<RunPage> {
   final job = Job();
-  late final Timer timer;
+  Timer? timer;
   JobStatus? status;
-  List<ItemResult>? results;
+  Batch? batch;
   Object? failure;
 
   @override
   void initState() {
     super.initState();
+    batch = widget.batch;
+    final start = widget.start;
+    if (start == null) return;
     timer = Timer.periodic(const Duration(milliseconds: 100), (_) => setState(() => status = job.status()));
-    widget
-        .start(job)
-        .then((r) => setState(() => results = r), onError: (Object e) => setState(() => failure = e))
-        .whenComplete(() => timer.cancel());
+    start(job)
+        .then(
+          (r) {
+            final b = Batch(
+              encrypt: widget.encrypt,
+              names: widget.names,
+              results: r,
+              recipients: widget.recipients,
+              packedAs: widget.packedAs,
+            );
+            AppState.addRecent(b);
+            if (mounted) setState(() => batch = b);
+          },
+          onError: (Object e) {
+            if (mounted) setState(() => failure = e);
+          },
+        )
+        .whenComplete(() => timer?.cancel());
   }
 
   @override
   void dispose() {
-    timer.cancel();
-    job.cancel();
+    timer?.cancel();
+    if (running) job.cancel();
     super.dispose();
   }
 
-  bool get running => results == null && failure == null;
+  bool get running => batch == null && failure == null;
 
   @override
   Widget build(BuildContext context) {
@@ -59,17 +97,14 @@ class _RunPageState extends State<RunPage> {
           builder: (c) => AlertDialog(
             content: Text(s.leaveRunning),
             actions: [
-              TextButton(onPressed: () => Navigator.pop(c, false), child: Text(s.cancel)),
-              TextButton(onPressed: () => Navigator.pop(c, true), child: Text(s.done)),
+              TextButton(onPressed: () => Navigator.pop(c, false), child: Text(s.keepGoing)),
+              TextButton(onPressed: () => Navigator.pop(c, true), child: Text(s.stop)),
             ],
           ),
         );
         if (stop == true) job.cancel();
       },
-      child: Scaffold(
-        appBar: AppBar(title: Text(running ? widget.title : s.results), automaticallyImplyLeading: !running),
-        body: SafeArea(child: running ? _progress(context) : _results(context)),
-      ),
+      child: Scaffold(body: SafeArea(child: running ? _progress(context) : _done(context))),
     );
   }
 
@@ -84,137 +119,223 @@ class _RunPageState extends State<RunPage> {
       JobStage.extracting => s.stageExtracting,
       _ => s.stageStarting,
     };
-    final i = (st?.item ?? 0).clamp(0, widget.names.length - 1);
     final n = widget.names.length;
+    final i = (st?.item ?? 0).clamp(0, n - 1);
     return Padding(
-      padding: const EdgeInsets.all(24),
+      padding: const EdgeInsets.fromLTRB(20, 0, 20, 16),
       child: Column(
         children: [
+          NavHeader(title: widget.encrypt ? s.encrypt : s.decrypt),
           const Spacer(),
+          SizedBox.square(
+            dimension: 92,
+            child: Stack(
+              alignment: Alignment.center,
+              children: [
+                SizedBox.square(
+                  dimension: 92,
+                  child: CircularProgressIndicator(
+                    value: st?.fraction,
+                    strokeWidth: 5,
+                    backgroundColor: p.fill,
+                    strokeCap: StrokeCap.round,
+                  ),
+                ),
+                Icon(
+                  widget.encrypt ? Icons.lock_outline_rounded : Icons.lock_open_rounded,
+                  size: 40,
+                  color: p.accent,
+                ),
+              ],
+            ),
+          ),
+          const SizedBox(height: 22),
           Text(
             widget.names[i],
             textAlign: TextAlign.center,
             maxLines: 2,
             overflow: TextOverflow.ellipsis,
-            style: TextStyle(fontSize: 17, fontWeight: FontWeight.w600, color: p.ink),
+            style: TextStyle(fontSize: 20, fontWeight: FontWeight.w700, color: p.ink),
           ),
           const SizedBox(height: 6),
-          Text(n > 1 ? '$stage · ${i + 1} / $n' : stage, style: TextStyle(color: p.ink2)),
-          const SizedBox(height: 20),
-          ClipRRect(
-            borderRadius: BorderRadius.circular(4),
-            child: LinearProgressIndicator(value: st?.fraction, minHeight: 8),
-          ),
-          const Spacer(),
-          OutlinedButton(onPressed: job.cancel, child: Text(s.cancel)),
+          Text(n > 1 ? '$stage · ${i + 1} / $n' : '$stage…', style: TextStyle(fontSize: 15, color: p.ink2)),
+          const Spacer(flex: 2),
+          Pill(label: s.cancel, style: PillStyle.secondary, onPressed: job.cancel),
         ],
       ),
     );
   }
 
-  Widget _results(BuildContext context) {
+  Widget _done(BuildContext context) {
     final s = S.current;
     final p = Palette.of(context);
-    if (failure != null) {
-      return _done(context, [
-        Card(
-          child: ListTile(
-            leading: Icon(Icons.error_outline, color: p.danger),
-            title: Text(plainError(failure!)),
+    final results = batch?.results ?? const <ItemResult>[];
+    final ok = [
+      for (final r in results)
+        if (r.error == null) r,
+    ];
+    final failed = results.length - ok.length + (failure != null ? 1 : 0);
+    final viewing = widget.batch != null;
+
+    final String title;
+    final IconData icon;
+    final Color color;
+    if (ok.isEmpty) {
+      title = widget.encrypt ? s.failedEncrypt : s.failedDecrypt;
+      icon = Icons.error_outline_rounded;
+      color = p.danger;
+    } else if (failed > 0) {
+      title = s.partial.replaceAll('{ok}', '${ok.length}').replaceAll('{fail}', '$failed');
+      icon = Icons.warning_amber_rounded;
+      color = p.warning;
+    } else {
+      final n = ok.length;
+      title = widget.encrypt
+          ? (n == 1 ? s.encryptedOne : s.encryptedN.replaceAll('{n}', '$n'))
+          : (n == 1 ? s.decryptedOne : s.decryptedN.replaceAll('{n}', '$n'));
+      icon = Icons.check_circle_outline_rounded;
+      color = p.success;
+    }
+    final foot = !widget.encrypt
+        ? s.footDecrypt
+        : widget.recipients > 0
+        ? s.footEncKeys
+        : s.footEncPass;
+    final outputs = [for (final r in ok) r.output!];
+
+    return Column(
+      children: [
+        Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 8),
+          child: NavHeader(
+            back: failed > 0 && !viewing ? s.back : null,
+            onBack: () => Navigator.pop(context, false),
+            trailing: TextLink(
+              label: s.done,
+              weight: FontWeight.w600,
+              size: 17,
+              onPressed: () => Navigator.pop(context, true),
+            ),
           ),
         ),
-      ]);
-    }
-    final r = results!;
-    final ok = r.where((x) => x.error == null).length;
-    return _done(context, [
-      Padding(
-        padding: const EdgeInsets.fromLTRB(4, 0, 4, 12),
-        child: Text(
-          s.summary.replaceAll('{ok}', '$ok').replaceAll('{fail}', '${r.length - ok}'),
-          style: TextStyle(color: p.ink2),
-        ),
-      ),
-      Card(
-        child: Column(
-          children: [
-            for (final (i, item) in r.indexed) ...[
-              if (i > 0) Divider(indent: 56, height: 1, color: p.hairline),
-              _ResultTile(item: item),
+        Expanded(
+          child: ListView(
+            padding: const EdgeInsets.fromLTRB(20, 6, 20, 20),
+            children: [
+              Center(
+                child: RoundBadge(icon: icon, color: color),
+              ),
+              const SizedBox(height: 14),
+              Text(
+                title,
+                textAlign: TextAlign.center,
+                style: TextStyle(
+                  fontSize: 26,
+                  fontWeight: FontWeight.w700,
+                  letterSpacing: -0.3,
+                  color: p.ink,
+                ),
+              ),
+              const SizedBox(height: 6),
+              Text(
+                ok.isEmpty ? s.failedBody : s.doneBody,
+                textAlign: TextAlign.center,
+                style: TextStyle(fontSize: 15, height: 1.4, color: p.ink2),
+              ),
+              const SizedBox(height: 26),
+              Rows(
+                children: [
+                  if (failure != null)
+                    ItemRow(
+                      icon: Icons.error_outline_rounded,
+                      tint: p.danger,
+                      title: widget.names.length == 1 ? widget.names.single : s.failedMeta,
+                      subtitle: plainError(failure!),
+                      subtitleColor: p.danger,
+                    ),
+                  for (final r in results) _row(context, r),
+                ],
+              ),
+              if (ok.isNotEmpty) ...[const SizedBox(height: 26), Hint(foot, center: true)],
             ],
-          ],
+          ),
         ),
-      ),
-      if (ok > 1) ...[
-        const SizedBox(height: 16),
-        OutlinedButton.icon(
-          onPressed: () => shareFiles([
-            for (final x in r.where((x) => x.error == null))
-              if (x.isDir) ...filesUnder(x.output!).map((f) => f.path) else x.output!,
-          ]),
-          icon: const Icon(Icons.ios_share),
-          label: Text('${s.share} ($ok)'),
-        ),
+        if (ok.isNotEmpty)
+          Padding(
+            padding: const EdgeInsets.fromLTRB(20, 10, 20, 16),
+            child: Column(
+              children: [
+                Pill(
+                  label: s.saveToFiles,
+                  icon: Icons.folder_outlined,
+                  onPressed: () async {
+                    try {
+                      final n = await saveAll(outputs);
+                      if (n > 0 && context.mounted) {
+                        toast(context, n == 1 ? s.saved : s.savedN.replaceAll('{n}', '$n'));
+                      }
+                    } catch (e) {
+                      if (context.mounted) toast(context, plainError(e));
+                    }
+                  },
+                ),
+                const SizedBox(height: 10),
+                Pill(
+                  label: s.shareAll,
+                  icon: Icons.ios_share_rounded,
+                  style: PillStyle.secondary,
+                  onPressed: () => shareFiles([
+                    for (final r in ok)
+                      if (r.isDir) ...filesUnder(r.output!).map((f) => f.path) else r.output!,
+                  ]),
+                ),
+              ],
+            ),
+          ),
       ],
-    ]);
+    );
   }
 
-  Widget _done(BuildContext context, List<Widget> children) => Column(
-    children: [
-      Expanded(
-        child: ListView(padding: const EdgeInsets.all(16), children: children),
-      ),
-      Padding(
-        padding: const EdgeInsets.all(16),
-        child: FilledButton(onPressed: () => Navigator.pop(context, results), child: Text(S.current.done)),
-      ),
-    ],
-  );
-}
-
-class _ResultTile extends StatelessWidget {
-  const _ResultTile({required this.item});
-  final ItemResult item;
-
-  @override
-  Widget build(BuildContext context) {
+  Widget _row(BuildContext context, ItemResult r) {
     final s = S.current;
     final p = Palette.of(context);
-    if (item.error != null) {
-      return ListTile(
-        leading: Icon(
-          item.error == ItemError.cancelled ? Icons.remove_circle_outline : Icons.error_outline,
-          color: item.error == ItemError.cancelled ? p.ink3 : p.danger,
-        ),
-        title: Text(baseName(item.input), maxLines: 1, overflow: TextOverflow.ellipsis),
-        subtitle: Text(errorText(item), style: TextStyle(color: p.danger)),
+    if (r.error != null) {
+      final cancelled = r.error == ItemError.cancelled;
+      return ItemRow(
+        icon: cancelled ? Icons.remove_circle_outline_rounded : Icons.error_outline_rounded,
+        tint: cancelled ? p.ink3 : p.danger,
+        title: baseName(r.input),
+        subtitle: errorText(r),
+        subtitleColor: cancelled ? p.ink3 : p.danger,
       );
     }
-    final out = item.output!;
-    final files = item.isDir ? filesUnder(out) : const <File>[];
-    return ListTile(
-      leading: Icon(item.isDir ? Icons.folder_outlined : Icons.check_circle_outline, color: p.success),
-      title: Text(baseName(out), maxLines: 1, overflow: TextOverflow.ellipsis),
-      subtitle: Text(
-        item.isDir ? s.folderFiles.replaceAll('{n}', '${files.length}') : formatSize(item.size.toInt()),
-      ),
-      trailing: Row(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          IconButton(
-            tooltip: s.share,
-            icon: const Icon(Icons.ios_share),
-            onPressed: () => shareFiles(item.isDir ? [for (final f in files) f.path] : [out]),
-          ),
-          if (!item.isDir)
-            IconButton(
-              tooltip: s.save,
-              icon: const Icon(Icons.save_alt),
-              onPressed: () async {
-                if (await saveFile(out) && context.mounted) toast(context, s.saved);
-              },
-            ),
-        ],
+    final out = r.output!;
+    final name = baseName(out);
+    // A folder is always packed, even without "Pack into one archive".
+    final input = baseName(r.input);
+    final packed =
+        widget.packedAs ??
+        (!widget.encrypt
+            ? null
+            : name == '$input.zip.age'
+            ? 'ZIP'
+            : name == '$input.7z.age'
+            ? '7z'
+            : null);
+    final meta = r.isDir
+        ? s.folderMeta.replaceAll('{n}', '${filesUnder(out).length}')
+        : [
+            formatSize(r.size.toInt()),
+            if (packed != null) s.packedAs.replaceAll('{fmt}', packed),
+          ].join(' · ');
+    return ItemRow(
+      icon: widget.encrypt ? Icons.lock_outline_rounded : itemIcon(isDir: r.isDir, name: name),
+      title: name,
+      subtitle: meta,
+      onTap: () => shareFiles(r.isDir ? [for (final f in filesUnder(out)) f.path] : [out]),
+      trailing: Padding(
+        padding: const EdgeInsets.only(right: 8),
+        child: Icon(Icons.check_rounded, size: 22, color: p.success),
       ),
     );
   }

@@ -38,6 +38,7 @@ class MainActivity : FlutterActivity() {
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
+        FileBridge(flutterEngine.dartExecutor.binaryMessenger, contentResolver)
         channel = MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "agevault/share").apply {
             setMethodCallHandler { call, result ->
                 when (call.method) {
