@@ -27,6 +27,28 @@ class _EncryptScreenState extends State<EncryptScreen> {
   final packName = TextEditingController(text: 'AgeVault');
   FolderFormat format = FolderFormat.zip;
 
+  @override
+  void initState() {
+    super.initState();
+    AppState.toEncrypt.addListener(_takeShared);
+    items.addAll(AppState.toEncrypt.value);
+    AppState.toEncrypt.value = const [];
+  }
+
+  @override
+  void dispose() {
+    AppState.toEncrypt.removeListener(_takeShared);
+    super.dispose();
+  }
+
+  /// Moves files other apps shared into this page's list.
+  void _takeShared() {
+    final shared = AppState.toEncrypt.value;
+    if (shared.isEmpty) return;
+    AppState.toEncrypt.value = const [];
+    setState(() => items.addAll(shared));
+  }
+
   Future<void> add() async {
     setState(() => loading = true);
     try {

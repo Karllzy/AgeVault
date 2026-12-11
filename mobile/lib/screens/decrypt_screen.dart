@@ -21,6 +21,28 @@ class _DecryptScreenState extends State<DecryptScreen> {
   final pass = TextEditingController();
   final visible = ValueNotifier(false);
 
+  @override
+  void initState() {
+    super.initState();
+    AppState.toDecrypt.addListener(_takeShared);
+    items.addAll(AppState.toDecrypt.value);
+    AppState.toDecrypt.value = const [];
+  }
+
+  @override
+  void dispose() {
+    AppState.toDecrypt.removeListener(_takeShared);
+    super.dispose();
+  }
+
+  /// Moves files other apps shared into this page's list.
+  void _takeShared() {
+    final shared = AppState.toDecrypt.value;
+    if (shared.isEmpty) return;
+    AppState.toDecrypt.value = const [];
+    setState(() => items.addAll(shared));
+  }
+
   Future<void> add() async {
     setState(() => loading = true);
     try {

@@ -1,6 +1,8 @@
 import 'package:material_ui/material_ui.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
+import 'files.dart';
+
 /// State shared between the tabs, and what is remembered between runs.
 ///
 /// Like the desktop app, AgeVault remembers which key mode each page used last and the
@@ -16,6 +18,11 @@ class AppState {
   static final encryptByKey = ValueNotifier(false);
   static final decryptByKey = ValueNotifier(false);
   static final postQuantum = ValueNotifier(true);
+
+  /// Files shared to AgeVault by other apps, waiting for the Encrypt or Decrypt page to
+  /// take them into its list.
+  static final toEncrypt = ValueNotifier<List<Picked>>(const []);
+  static final toDecrypt = ValueNotifier<List<Picked>>(const []);
 
   static Future<void> init() async {
     _prefs = await SharedPreferences.getInstance();

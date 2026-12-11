@@ -70,6 +70,9 @@ class S {
     required this.warnOk,
     required this.keyLoaded,
     required this.leaveRunning,
+    required this.sharedKeys,
+    required this.sharedNotKey,
+    required this.sharedFailed,
   });
 
   final String appName;
@@ -88,6 +91,7 @@ class S {
   final String keysIntro, generate, postQuantum, pqHint, publicKey, secretKey;
   final String copy, copied, exportPublic, exportPrivate, useForEncrypt, useForDecrypt;
   final String warnTitle, warnBody, warnOk, keyLoaded, leaveRunning;
+  final String sharedKeys, sharedNotKey, sharedFailed;
 
   /// Picked once from the system locale at startup.
   static final S current = _forLocale(PlatformDispatcher.instance.locale.toLanguageTag());
@@ -164,6 +168,9 @@ class S {
     warnOk: 'I understand, export',
     keyLoaded: 'Private key loaded',
     leaveRunning: 'Stop the running task?',
+    sharedKeys: 'Public keys added: {n}',
+    sharedNotKey: 'The shared text is not a public key',
+    sharedFailed: 'Could not read {n} of the shared files',
   );
 
   static const zhHans = S(
@@ -233,5 +240,8 @@ class S {
     warnOk: '我已了解，导出',
     keyLoaded: '已载入私钥',
     leaveRunning: '要停止正在进行的任务吗？',
+    sharedKeys: '已添加公钥：{n} 个',
+    sharedNotKey: '分享的文字不是公钥',
+    sharedFailed: '有 {n} 个分享的文件无法读取',
   );
 }

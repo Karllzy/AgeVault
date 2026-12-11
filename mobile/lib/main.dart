@@ -1,6 +1,7 @@
 import 'package:material_ui/material_ui.dart';
 
 import 'files.dart';
+import 'inbox.dart';
 import 'screens/decrypt_screen.dart';
 import 'screens/encrypt_screen.dart';
 import 'screens/keys_screen.dart';
@@ -14,6 +15,7 @@ Future<void> main() async {
   await RustLib.init();
   await Future.wait([Workspace.init(), AppState.init()]);
   runApp(const AgeVaultApp());
+  Inbox.init();
 }
 
 class AgeVaultApp extends StatelessWidget {
@@ -23,6 +25,7 @@ class AgeVaultApp extends StatelessWidget {
   Widget build(BuildContext context) {
     return MaterialApp(
       title: S.current.appName,
+      scaffoldMessengerKey: messenger,
       debugShowCheckedModeBanner: false,
       theme: buildTheme(Brightness.light),
       darkTheme: buildTheme(Brightness.dark),

@@ -13,6 +13,13 @@ The Android and iOS app, in Flutter. Encryption runs in Rust: `rust/` wraps the 
 
 Results are shared through the system share sheet or saved with the system save dialog.
 
+On Android, AgeVault also takes files from other apps, through Share or Open with:
+`.age` files land on Decrypt, anything else on Encrypt, and shared text is read as
+public keys. `MainActivity.kt` receives them and copies them into the workspace when the
+Dart side asks (`lib/inbox.dart`). The activity is `singleTask`, so a share always reaches
+the one running copy of the app instead of starting a second one that would clear its
+workspace.
+
 ## How files are handled
 
 On Android the file picker returns `content://` URIs, which Rust cannot open, so every

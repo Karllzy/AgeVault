@@ -20,6 +20,8 @@ class Workspace {
     FilePicker.clearTemporaryFiles().ignore();
   }
 
+  static String get path => _root.path;
+
   static int _n = 0;
 
   /// A new, empty directory.
