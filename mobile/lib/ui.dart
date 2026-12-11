@@ -133,7 +133,7 @@ class TextLink extends StatelessWidget {
   }
 }
 
-enum PillStyle { primary, secondary, tinted }
+enum PillStyle { primary, secondary, tinted, warning, danger }
 
 /// The design's rounded button.
 class Pill extends StatelessWidget {
@@ -163,6 +163,8 @@ class Pill extends StatelessWidget {
       PillStyle.primary => (p.accent, Colors.white),
       PillStyle.secondary => (p.fill, p.ink),
       PillStyle.tinted => (p.group, p.link),
+      PillStyle.warning => (p.warning, p.onAlert),
+      PillStyle.danger => (p.danger, p.onAlert),
     };
     final size =
         fontSize ??
@@ -803,3 +805,69 @@ String clock(DateTime t) => '${t.hour.toString().padLeft(2, '0')}:${t.minute.toS
 String sizeOrFolder(Picked p) => p.isDir
     ? '${S.current.folderMeta.replaceAll('{n}', '${p.files}')} · ${formatSize(p.size)}'
     : formatSize(p.size);
+
+/// A small coloured label, such as "In use" or "Not backed up".
+class Tag extends StatelessWidget {
+  const Tag(this.text, {super.key, required this.color});
+  final String text;
+  final Color color;
+
+  @override
+  Widget build(BuildContext context) => Container(
+    padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
+    decoration: BoxDecoration(color: color.withValues(alpha: 0.16), borderRadius: BorderRadius.circular(10)),
+    child: Text(
+      text,
+      style: TextStyle(fontSize: 12, fontWeight: FontWeight.w600, color: color),
+    ),
+  );
+}
+
+/// A bottom sheet with a badge, a title, a message and two buttons, like the private-key
+/// warning in the design. Gives true for [ok], false for [no] and null when dismissed.
+Future<bool?> askSheet(
+  BuildContext context, {
+  required IconData icon,
+  required Color color,
+  required String title,
+  required String body,
+  required String ok,
+  required String no,
+  PillStyle okStyle = PillStyle.primary,
+}) {
+  final p = Palette.of(context);
+  return showModalBottomSheet<bool>(
+    context: context,
+    backgroundColor: p.group,
+    showDragHandle: true,
+    isScrollControlled: true,
+    shape: const RoundedRectangleBorder(borderRadius: BorderRadius.vertical(top: Radius.circular(28))),
+    builder: (c) => SafeArea(
+      child: Padding(
+        padding: const EdgeInsets.fromLTRB(24, 0, 24, 16),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            RoundBadge(icon: icon, color: color, size: 68),
+            const SizedBox(height: 14),
+            Text(
+              title,
+              textAlign: TextAlign.center,
+              style: TextStyle(fontSize: 20, fontWeight: FontWeight.w700, color: p.ink),
+            ),
+            const SizedBox(height: 10),
+            Text(
+              body,
+              textAlign: TextAlign.center,
+              style: TextStyle(fontSize: 15, height: 1.47, color: p.ink2),
+            ),
+            const SizedBox(height: 22),
+            Pill(label: ok, style: okStyle, onPressed: () => Navigator.pop(c, true)),
+            const SizedBox(height: 10),
+            Pill(label: no, style: PillStyle.secondary, onPressed: () => Navigator.pop(c, false)),
+          ],
+        ),
+      ),
+    ),
+  );
+}

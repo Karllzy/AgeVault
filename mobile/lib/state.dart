@@ -12,7 +12,7 @@ class Batch {
     required this.encrypt,
     required this.names,
     required this.results,
-    this.recipients = 0,
+    this.keys = const [],
     this.packedAs,
   }) : at = DateTime.now();
 
@@ -20,8 +20,10 @@ class Batch {
   final List<String> names;
   final List<ItemResult> results;
 
-  /// How many public keys it was encrypted to; 0 for a passphrase.
-  final int recipients;
+  /// The public keys it was encrypted to; none for a passphrase.
+  final List<String> keys;
+
+  int get recipients => keys.length;
 
   /// 'ZIP' or '7z' when the items were packed into one archive.
   final String? packedAs;
@@ -33,7 +35,8 @@ class Batch {
 /// State shared between the screens, and what is remembered between runs.
 ///
 /// Like the desktop app, AgeVault remembers which key mode each page used last and the
-/// public keys that last worked. Passphrases and private keys are never saved.
+/// public keys that last worked. Passphrases are never saved; key pairs made in AgeVault
+/// are saved by [Keyring], in the platform's secure storage.
 class AppState {
   static late SharedPreferences _prefs;
 
@@ -48,9 +51,6 @@ class AppState {
 
   /// The private key (the text of an identity file) for this run only.
   static final identity = ValueNotifier<String?>(null);
-
-  /// The key pair made on the Keys tab, kept for this run only.
-  static final myKey = ValueNotifier<GeneratedKey?>(null);
 
   static final encryptByKey = ValueNotifier(false);
   static final decryptByKey = ValueNotifier(false);

@@ -141,6 +141,40 @@ mod tests {
         }
     }
 
+    /// The apps decrypt with every saved key at once, as one identity file holding
+    /// post-quantum and classic keys together.
+    #[test]
+    fn several_saved_keys_open_a_file_for_any_of_them() {
+        use std::io::{Read, Write};
+
+        let keys = [KeyPair::generate(true), KeyPair::generate(false)];
+        let all: String = keys
+            .iter()
+            .map(|k| k.identity_file_contents("now"))
+            .collect();
+        for k in &keys {
+            let mut sealed = Vec::new();
+            let mut w = EncryptKey::Recipients(parse_recipients(&k.public).unwrap())
+                .encryptor()
+                .unwrap()
+                .wrap_output(&mut sealed)
+                .unwrap();
+            w.write_all(b"hello").unwrap();
+            w.finish().unwrap();
+
+            let ids = load_identities_from_text(&all).unwrap();
+            assert_eq!(ids.len(), 2);
+            let mut out = Vec::new();
+            age::Decryptor::new(&sealed[..])
+                .unwrap()
+                .decrypt(ids.iter().map(|i| i.as_ref() as &dyn Identity))
+                .unwrap()
+                .read_to_end(&mut out)
+                .unwrap();
+            assert_eq!(out, b"hello");
+        }
+    }
+
     #[test]
     fn rejects_garbage() {
         assert!(parse_recipients("hello").is_err());

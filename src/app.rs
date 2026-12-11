@@ -18,12 +18,13 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::i18n::{self, Lang, t};
+use crate::keys::{KeyInfo, Keys};
 use crate::settings::{HistoryEntry, Settings};
 use crate::ui::{
     self, Glyph, Pal, chip, group, icon_btn, labeled_row, pill, row, section_label, segmented,
 };
 use agevault_core::archive::ArchiveFormat;
-use agevault_core::crypto::{self, DecryptKey, EncryptKey, KeyPair};
+use agevault_core::crypto::{self, DecryptKey, EncryptKey};
 use agevault_core::jobs::{self, DecryptHint, DecryptOptions, EncryptOptions, Outcome, Stage};
 use agevault_core::passphrase;
 
@@ -60,6 +61,30 @@ struct ResultLine {
 
 type LangSelect = SelectState<Vec<&'static str>>;
 
+/// What happens to the public key once the "back up first" question is answered.
+#[derive(Clone, Copy)]
+enum PublicAction {
+    Copy,
+    Export,
+}
+
+enum Dialog {
+    /// "Keep your private key safe", before a private key is exported. `then` is the
+    /// public-key action that asked for the backup, done once it is saved.
+    Export {
+        public: String,
+        then: Option<PublicAction>,
+    },
+    /// "Back up the private key first?", the first time a key without a backup goes out.
+    ShareFirst {
+        public: String,
+        action: PublicAction,
+    },
+    Delete {
+        public: String,
+    },
+}
+
 pub struct AgeVault {
     settings: Settings,
     /// 0 = encrypt, 1 = decrypt, 2 = keys (full view only).
@@ -85,9 +110,10 @@ pub struct AgeVault {
     dec_identity: Entity<TextareaState>,
     dec_output: Option<PathBuf>,
 
-    keypair: Option<KeyPair>,
-    /// The "keep your private key safe" dialog is open.
-    confirm_export: bool,
+    /// Key pairs made in AgeVault; the first is the current one.
+    keys: Keys,
+    /// A dialog over the window, if one is open.
+    dialog: Option<Dialog>,
     /// The glass switch slides from `mode_from[side]`; `mode_seq` restarts its animation.
     mode_from: [usize; 2],
     mode_seq: usize,
@@ -95,12 +121,15 @@ pub struct AgeVault {
     job: Option<RunningJob>,
     results: Vec<ResultLine>,
     results_target: Target,
+    /// The public keys the last results were encrypted to.
+    results_keys: Vec<String>,
     _subscriptions: Vec<Subscription>,
 }
 
 impl AgeVault {
     pub fn new(settings: Settings, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let s = t();
+        let keys = Keys::load(&settings.keys);
         let enc_pass = cx.new(|cx| {
             InputState::new(window, cx)
                 .masked(true)
@@ -188,13 +217,14 @@ impl AgeVault {
             dec_pass,
             dec_identity,
             dec_output: None,
-            keypair: None,
-            confirm_export: false,
+            keys,
+            dialog: None,
             mode_from: [enc_mode, dec_mode],
             mode_seq: 0,
             job: None,
             results: Vec::new(),
             results_target: Target::Encrypt,
+            results_keys: Vec::new(),
             _subscriptions: subs,
         }
     }
@@ -636,6 +666,14 @@ impl AgeVault {
         // Remember what was done, and the public keys that worked.
         let at = ::time::OffsetDateTime::now_utc().unix_timestamp();
         let encrypt = job.target == Target::Encrypt;
+        self.results_keys = job
+            .remember
+            .iter()
+            .flat_map(|text| text.lines())
+            .map(str::trim)
+            .filter(|l| !l.is_empty() && !l.starts_with('#'))
+            .map(String::from)
+            .collect();
         self.settings
             .record(self.results.iter().map(|r| HistoryEntry {
                 at,
@@ -670,23 +708,106 @@ impl AgeVault {
 
     // ---------------------------------------------------------------- keys
 
-    fn generate_key(&mut self, cx: &mut Context<Self>) {
-        self.keypair = Some(KeyPair::generate(self.settings.post_quantum));
+    /// Writes the saved keys' public halves to the settings file.
+    fn persist_keys(&mut self) {
+        self.settings.keys = self.keys.infos();
+        self.settings.save();
+    }
+
+    fn generate_key(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self
+            .keys
+            .generate(self.settings.post_quantum, now_utc())
+            .is_err()
+        {
+            window.push_notification(Notification::error(t().key_save_failed), cx);
+        }
+        self.persist_keys();
         cx.notify();
     }
 
-    /// Exports the private key. Only called after the warning dialog was confirmed.
-    fn save_key(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(kp) = &self.keypair else { return };
-        let contents = kp.identity_file_contents(&now_utc());
-        self.save_text(contents, "age-key.txt", window, cx);
+    fn use_key(&mut self, public: &str, cx: &mut Context<Self>) {
+        self.keys.make_current(public);
+        self.persist_keys();
+        cx.notify();
     }
 
-    /// Exports the public key, to hand out to whoever will encrypt files for you.
-    fn save_public(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(kp) = &self.keypair else { return };
-        let contents = format!("{}\n", kp.public);
-        self.save_text(contents, "age-public-key.txt", window, cx);
+    fn delete_key(&mut self, public: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if let Err(e) = self.keys.delete(public) {
+            window.push_notification(Notification::error(e), cx);
+        }
+        self.persist_keys();
+        cx.notify();
+    }
+
+    fn mark_backed_up(&mut self, public: &str) {
+        if let Some(k) = self.keys.get_mut(public) {
+            k.info.backed_up = true;
+        }
+        self.persist_keys();
+    }
+
+    /// Exports a private key. Only called after the warning dialog was confirmed; marks
+    /// the key backed up once the file is written, then does `then`.
+    fn save_key(
+        &mut self,
+        public: &str,
+        then: Option<PublicAction>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(k) = self.keys.get(public) else {
+            return;
+        };
+        let contents = k.identity_file();
+        let name = format!("age-key-{}.txt", k.info.tail());
+        let public = public.to_string();
+        self.save_text(contents, &name, window, cx, move |this, window, cx| {
+            this.mark_backed_up(&public);
+            if let Some(action) = then {
+                this.do_public(&public, action, window, cx);
+            }
+        });
+    }
+
+    /// Copy or Export of a public key. The first time a key without a backup goes out,
+    /// asks to back up its private key first: files encrypted to it need it.
+    fn send_public(
+        &mut self,
+        public: &str,
+        action: PublicAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(k) = self.keys.get(public)
+            && !k.info.backed_up
+            && !k.info.share_warned
+        {
+            self.dialog = Some(Dialog::ShareFirst {
+                public: public.to_string(),
+                action,
+            });
+            cx.notify();
+            return;
+        }
+        self.do_public(public, action, window, cx);
+    }
+
+    fn do_public(
+        &mut self,
+        public: &str,
+        action: PublicAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match action {
+            PublicAction::Copy => self.copy(public.to_string(), window, cx),
+            PublicAction::Export => {
+                let tail = &public[public.len().saturating_sub(6)..];
+                let name = format!("age-public-key-{tail}.txt");
+                self.save_text(format!("{public}\n"), &name, window, cx, |_, _, _| {});
+            }
+        }
     }
 
     fn save_text(
@@ -695,6 +816,7 @@ impl AgeVault {
         file_name: &str,
         window: &mut Window,
         cx: &mut Context<Self>,
+        on_saved: impl FnOnce(&mut Self, &mut Window, &mut Context<Self>) + 'static,
     ) {
         let dir = dirs::document_dir()
             .or_else(dirs::home_dir)
@@ -703,14 +825,20 @@ impl AgeVault {
         cx.spawn_in(window, async move |this, cx| {
             let Ok(Ok(Some(path))) = rx.await else { return };
             let result = std::fs::write(&path, contents);
-            this.update_in(cx, |_, window, cx| {
-                let note = match result {
-                    Ok(()) => Notification::success(
-                        t().saved_to.replace("{}", &path.display().to_string()),
-                    ),
-                    Err(e) => Notification::error(e.to_string()),
-                };
-                window.push_notification(note, cx);
+            this.update_in(cx, |this, window, cx| {
+                match result {
+                    Ok(()) => {
+                        window.push_notification(
+                            Notification::success(
+                                t().saved_to.replace("{}", &path.display().to_string()),
+                            ),
+                            cx,
+                        );
+                        on_saved(this, window, cx);
+                    }
+                    Err(e) => window.push_notification(Notification::error(e.to_string()), cx),
+                }
+                cx.notify();
             })
             .ok();
         })
@@ -1568,6 +1696,7 @@ impl AgeVault {
                     el.child(self.render_progress(job, p))
                 } else if showing_results {
                     el.child(self.render_results(p))
+                        .children(self.render_backup_reminder(p, cx))
                 } else {
                     el.child(
                         v_flex()
@@ -1944,7 +2073,11 @@ impl AgeVault {
                 el.child(
                     v_flex()
                         .child(section_label(s.results, p))
-                        .child(self.render_results(p)),
+                        .child(self.render_results(p))
+                        .children(
+                            self.render_backup_reminder(p, cx)
+                                .map(|card| card.mt(px(10.))),
+                        ),
                 )
             })
     }
@@ -1993,143 +2126,407 @@ impl AgeVault {
     fn render_keys(&self, p: Pal, cx: &mut Context<Self>) -> impl IntoElement {
         let s = t();
         let mono = cx.theme().mono_font_family.clone();
-        let key_text = move |text: String| {
-            row().child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .py(px(4.))
-                    .font_family(mono.clone())
-                    .text_size(px(12.))
-                    .text_color(p.ink)
-                    .child(text),
-            )
-        };
 
-        v_flex()
+        let mut col = v_flex()
             .gap(px(22.))
             .child(text(13., p.ink2).child(s.keys_intro))
+            .child(group(
+                vec![
+                    row()
+                        .justify_between()
+                        .child(
+                            v_flex()
+                                .flex_1()
+                                .gap(px(2.))
+                                .child(text(13., p.ink).child(s.post_quantum))
+                                .child(text(12., p.ink2).child(s.pq_hint)),
+                        )
+                        .child(
+                            Switch::new("pq")
+                                .checked(self.settings.post_quantum)
+                                .on_change(cx.listener(|this, checked: &bool, _, cx| {
+                                    this.settings.post_quantum = *checked;
+                                    this.settings.save();
+                                    cx.notify();
+                                })),
+                        )
+                        .into_any_element(),
+                ],
+                p,
+            ));
+        if !self.keys.unreadable.is_empty() {
+            col = col.child(
+                text(12., p.warning).child(
+                    s.keys_unreadable
+                        .replace("{}", &self.keys.unreadable.len().to_string()),
+                ),
+            );
+        }
+        let Some(current) = self.keys.current() else {
+            return col.child(
+                h_flex().child(
+                    pill("generate", s.generate)
+                        .primary()
+                        .glyph(Glyph::Key)
+                        .on_click(cx.listener(|this, _, window, cx| this.generate_key(window, cx))),
+                ),
+            );
+        };
+
+        // ---- the current key
+        let info = &current.info;
+        let public = info.public.clone();
+        let secret = current.secret.expose_secret().to_string();
+        let masked = format!("{}{}", &secret[..secret.len().min(20)], "•".repeat(12));
+        let mono_text = |size: f32, color: Hsla, s: String| {
+            div()
+                .font_family(mono.clone())
+                .text_size(px(size))
+                .text_color(color)
+                .child(s)
+        };
+        let card = v_flex()
+            .w_full()
+            .gap(px(10.))
+            .px(px(14.))
+            .py(px(12.))
+            .rounded(px(12.))
+            .bg(p.group)
+            .when(!p.dark, |el| el.border_1().border_color(p.hairline))
             .child(
-                v_flex()
-                    .gap(px(12.))
-                    .child(group(
-                        vec![
-                            row()
-                                .justify_between()
-                                .child(
-                                    v_flex()
-                                        .flex_1()
-                                        .gap(px(2.))
-                                        .child(text(13., p.ink).child(s.post_quantum))
-                                        .child(text(12., p.ink3).child(s.pq_hint)),
-                                )
-                                .child(
-                                    Switch::new("pq")
-                                        .checked(self.settings.post_quantum)
-                                        .on_change(cx.listener(|this, checked: &bool, _, cx| {
-                                            this.settings.post_quantum = *checked;
-                                            this.settings.save();
-                                            cx.notify();
-                                        })),
-                                )
-                                .into_any_element(),
-                        ],
-                        p,
-                    ))
-                    .child(
-                        h_flex().child(
-                            pill("generate", s.generate)
-                                .primary()
-                                .glyph(Glyph::Key)
-                                .on_click(cx.listener(|this, _, _, cx| this.generate_key(cx))),
-                        ),
-                    ),
+                h_flex()
+                    .gap(px(8.))
+                    .child(tag(s.in_use, p.success))
+                    .when(!info.backed_up, |el| {
+                        el.child(tag(s.not_backed_up, p.warning))
+                    })
+                    .child(text(12., p.ink2).child(made(info))),
             )
-            .when_some(self.keypair.as_ref(), |el, kp| {
-                let public = kp.public.clone();
-                let secret = kp.secret.expose_secret().to_string();
-                let masked = format!("{}{}", &secret[..secret.len().min(20)], "•".repeat(24));
-                el.child(v_flex().child(section_label(s.public_key, p)).child(group(
-                    vec![
-                            key_text(abbreviate(&public)).into_any_element(),
-                            row()
-                                .justify_end()
-                                .gap(px(4.))
-                                .child(
-                                    pill("copy-pub", s.copy)
-                                        .plain()
-                                        .glyph(Glyph::Copy)
-                                        .on_click({
-                                            let public = public.clone();
-                                            cx.listener(move |this, _, window, cx| {
-                                                this.copy(public.clone(), window, cx)
-                                            })
-                                        }),
-                                )
-                                .child(
-                                    pill("save-pub", s.export_public)
-                                        .plain()
-                                        .glyph(Glyph::Export)
-                                        .on_click(cx.listener(|this, _, window, cx| {
-                                            this.save_public(window, cx)
-                                        })),
-                                )
-                                .child(pill("use-pub", s.use_for_encrypt).plain().on_click({
-                                    let public = public.clone();
-                                    cx.listener(move |this, _, window, cx| {
-                                        append_text(&this.enc_recipients, &public, window, cx);
-                                        this.set_mode(Target::Encrypt, 1);
-                                        this.tab = 0;
-                                        cx.notify();
-                                    })
-                                }))
-                                .into_any_element(),
-                        ],
-                    p,
-                )))
-                .child(v_flex().child(section_label(s.secret_key, p)).child(group(
-                    vec![
-                            key_text(masked).into_any_element(),
-                            row()
-                                .justify_end()
-                                .gap(px(4.))
-                                .child(
-                                    pill("copy-sec", s.copy)
-                                        .plain()
-                                        .glyph(Glyph::Copy)
-                                        .on_click({
-                                            let secret = secret.clone();
-                                            cx.listener(move |this, _, window, cx| {
-                                                this.copy(secret.clone(), window, cx)
-                                            })
-                                        }),
-                                )
-                                .child(
-                                    pill("save-sec", s.save_key)
-                                        .plain()
-                                        .glyph(Glyph::Export)
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            // Warn first: see `render_export_warning`.
-                                            this.confirm_export = true;
-                                            cx.notify();
-                                        })),
-                                )
-                                .child(pill("use-sec", s.use_for_decrypt).plain().on_click(
-                                    cx.listener(move |this, _, window, cx| {
-                                        this.dec_identity.update(cx, |st, cx| {
-                                            st.set_value(secret.clone(), window, cx)
+            .child(mono_text(12., p.ink, abbreviate(&public)).line_height(px(18.)))
+            .child(
+                h_flex()
+                    .ml(px(-10.))
+                    .gap(px(4.))
+                    .child(
+                        pill("copy-pub", s.copy)
+                            .plain()
+                            .glyph(Glyph::Copy)
+                            .on_click({
+                                let public = public.clone();
+                                cx.listener(move |this, _, window, cx| {
+                                    this.send_public(&public, PublicAction::Copy, window, cx)
+                                })
+                            }),
+                    )
+                    .child(
+                        pill("save-pub", s.export_public)
+                            .plain()
+                            .glyph(Glyph::Export)
+                            .on_click({
+                                let public = public.clone();
+                                cx.listener(move |this, _, window, cx| {
+                                    this.send_public(&public, PublicAction::Export, window, cx)
+                                })
+                            }),
+                    )
+                    .child(pill("use-pub", s.use_for_encrypt).plain().on_click({
+                        let public = public.clone();
+                        cx.listener(move |this, _, window, cx| {
+                            append_text(&this.enc_recipients, &public, window, cx);
+                            this.set_mode(Target::Encrypt, 1);
+                            this.tab = 0;
+                            cx.notify();
+                        })
+                    })),
+            )
+            .child(div().h(px(1.)).bg(p.hairline))
+            .child(
+                h_flex()
+                    .gap(px(4.))
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .child(text(12., p.ink2).child(s.private_key))
+                            .child(one_line(mono_text(12., p.ink2, masked))),
+                    )
+                    .child(
+                        pill("copy-sec", s.copy)
+                            .plain()
+                            .glyph(Glyph::Copy)
+                            .on_click({
+                                // Copying the private key out counts as backing it up.
+                                let (public, secret) = (public.clone(), secret.clone());
+                                cx.listener(move |this, _, window, cx| {
+                                    this.copy(secret.clone(), window, cx);
+                                    this.mark_backed_up(&public);
+                                    cx.notify();
+                                })
+                            }),
+                    )
+                    .child(pill("use-sec", s.use_for_decrypt).plain().on_click({
+                        let secret = secret.clone();
+                        cx.listener(move |this, _, window, cx| {
+                            this.dec_identity
+                                .update(cx, |st, cx| st.set_value(secret.clone(), window, cx));
+                            this.set_mode(Target::Decrypt, 1);
+                            this.tab = 1;
+                            cx.notify();
+                        })
+                    }))
+                    .child({
+                        let open = {
+                            let public = public.clone();
+                            cx.listener(move |this, _, _, cx| {
+                                // Warn first: see `render_dialog`.
+                                this.dialog = Some(Dialog::Export {
+                                    public: public.clone(),
+                                    then: None,
+                                });
+                                cx.notify();
+                            })
+                        };
+                        if info.backed_up {
+                            pill("save-sec", s.save_key)
+                                .plain()
+                                .glyph(Glyph::Export)
+                                .on_click(open)
+                        } else {
+                            pill("save-sec", s.back_up).warning().on_click(open)
+                        }
+                    }),
+            );
+        col =
+            col.child(
+                v_flex()
+                    .child(
+                        h_flex()
+                            .justify_between()
+                            .px(px(4.))
+                            .pb(px(2.))
+                            .child(
+                                text(12., p.ink2)
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child(s.current_key),
+                            )
+                            .child(
+                                pill("new-key", s.new_key)
+                                    .plain()
+                                    .glyph(Glyph::Add)
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.generate_key(window, cx)
+                                    })),
+                            ),
+                    )
+                    .child(card),
+            );
+
+        // ---- earlier keys
+        let recent: Vec<AnyElement> = self
+            .keys
+            .list
+            .iter()
+            .enumerate()
+            .skip(1)
+            .map(|(i, k)| {
+                let public = k.info.public.clone();
+                let status = if k.info.backed_up {
+                    s.backed_up
+                } else {
+                    s.not_backed_up
+                };
+                row()
+                    .child(
+                        div()
+                            .flex_none()
+                            .size(px(30.))
+                            .rounded(px(8.))
+                            .bg(p.accent_soft)
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(Glyph::Key.icon().size(px(16.)).text_color(p.accent)),
+                    )
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .child(one_line(mono_text(12., p.ink, short_key(&public))))
+                            .child(one_line(
+                                text(12., if k.info.backed_up { p.ink2 } else { p.warning })
+                                    .child(format!("{} · {status}", made(&k.info))),
+                            )),
+                    )
+                    .child(pill(("use-key", i), s.use_key).plain().on_click({
+                        let public = public.clone();
+                        cx.listener(move |this, _, _, cx| this.use_key(&public, cx))
+                    }))
+                    .child(
+                        icon_btn(("del-key", i), Glyph::Close)
+                            .tip(s.delete_key)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.dialog = Some(Dialog::Delete {
+                                    public: public.clone(),
+                                });
+                                cx.notify();
+                            })),
+                    )
+                    .into_any_element()
+            })
+            .collect();
+        if !recent.is_empty() {
+            col = col.child(
+                v_flex()
+                    .child(section_label(s.recent_keys, p))
+                    .child(group(recent, p)),
+            );
+        }
+        col.child(
+            v_flex()
+                .gap(px(10.))
+                .items_start()
+                .child(text(12., p.ink2).px(px(4.)).child(s.keys_saved_hint))
+                .child(
+                    div()
+                        .id("del-current")
+                        .px(px(10.))
+                        .py(px(5.))
+                        .rounded_full()
+                        .cursor_pointer()
+                        .text_size(px(13.))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(p.danger)
+                        .hover(move |st| st.bg(p.danger.opacity(0.1)))
+                        .child(s.delete_key)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.dialog = Some(Dialog::Delete {
+                                public: public.clone(),
+                            });
+                            cx.notify();
+                        })),
+                ),
+        )
+    }
+
+    /// Under the results of an encryption to a key made here whose private key has no
+    /// backup: those files are lost with the computer, so say so until it is backed up.
+    fn render_backup_reminder(&self, p: Pal, cx: &mut Context<Self>) -> Option<Div> {
+        if self.results_target != Target::Encrypt || !self.results.iter().any(|r| r.ok) {
+            return None;
+        }
+        let key = self.keys.not_backed_up(&self.results_keys).next()?;
+        let s = t();
+        let public = key.info.public.clone();
+        Some(
+            h_flex()
+                .w_full()
+                .items_start()
+                .gap(px(12.))
+                .px(px(14.))
+                .py(px(12.))
+                .rounded(px(12.))
+                .bg(p.warning.opacity(0.12))
+                .child(
+                    Glyph::Warning
+                        .icon()
+                        .size(px(20.))
+                        .flex_none()
+                        .text_color(p.warning),
+                )
+                .child(
+                    v_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .gap(px(4.))
+                        .items_start()
+                        .child(
+                            text(13., p.ink)
+                                .font_weight(FontWeight::BOLD)
+                                .child(s.backup_title),
+                        )
+                        .child(
+                            text(13., p.ink)
+                                .line_height(relative(1.45))
+                                .child(s.backup_body.replace("{}", &short_key(&public))),
+                        )
+                        .child(
+                            div().pt(px(6.)).child(
+                                pill("backup-now", s.backup_button).warning().on_click(
+                                    cx.listener(move |this, _, _, cx| {
+                                        this.dialog = Some(Dialog::Export {
+                                            public: public.clone(),
+                                            then: None,
                                         });
-                                        this.set_mode(Target::Decrypt, 1);
-                                        this.tab = 1;
                                         cx.notify();
                                     }),
-                                ))
-                                .into_any_element(),
-                        ],
-                    p,
-                )))
-            })
+                                ),
+                            ),
+                        ),
+                ),
+        )
     }
+}
+
+/// A small coloured label, such as "In use" or "Not backed up".
+fn tag(label: &'static str, color: Hsla) -> Div {
+    div()
+        .flex_none()
+        .px(px(8.))
+        .py(px(1.))
+        .rounded_full()
+        .bg(color.opacity(0.14))
+        .text_color(color)
+        .text_size(px(12.))
+        .font_weight(FontWeight::SEMIBOLD)
+        .child(label)
+}
+
+/// A key with its middle left out: `age1pq1j7nrfmh…kn3u3l`.
+fn short_key(key: &str) -> String {
+    let chars: Vec<char> = key.chars().collect();
+    if chars.len() <= 21 {
+        return key.to_string();
+    }
+    let head: String = chars[..14].iter().collect();
+    let tail: String = chars[chars.len() - 6..].iter().collect();
+    format!("{head}…{tail}")
+}
+
+/// `Post-quantum key · 09:41`, or the date for a key made on another day.
+fn made(info: &KeyInfo) -> String {
+    let s = t();
+    let kind = if info.post_quantum() {
+        s.kind_pq
+    } else {
+        s.kind_x25519
+    };
+    let when = parse_utc(&info.created)
+        .map(|at| {
+            let offset =
+                ::time::UtcOffset::current_local_offset().unwrap_or(::time::UtcOffset::UTC);
+            let at = at.to_offset(offset);
+            let now = ::time::OffsetDateTime::now_utc().to_offset(offset);
+            if at.date() == now.date() {
+                format!("{:02}:{:02}", at.hour(), at.minute())
+            } else {
+                format!("{}-{:02}-{:02}", at.year(), at.month() as u8, at.day())
+            }
+        })
+        .unwrap_or_else(|| info.created.chars().take(10).collect());
+    format!("{kind} · {when}")
+}
+
+/// Reads `2026-12-11T09:41:00Z`, as [`now_utc`] writes it.
+fn parse_utc(s: &str) -> Option<::time::OffsetDateTime> {
+    let n = |r: std::ops::Range<usize>| s.get(r)?.parse::<u32>().ok();
+    let date = ::time::Date::from_calendar_date(
+        n(0..4)? as i32,
+        ::time::Month::try_from(n(5..7)? as u8).ok()?,
+        n(8..10)? as u8,
+    )
+    .ok()?;
+    let time = ::time::Time::from_hms(n(11..13)? as u8, n(14..16)? as u8, n(17..19)? as u8).ok()?;
+    Some(::time::PrimitiveDateTime::new(date, time).assume_utc())
 }
 
 impl Render for AgeVault {
@@ -2140,6 +2537,7 @@ impl Render for AgeVault {
         } else {
             self.render_compact(p, cx)
         };
+        let dialog = self.render_dialog(p, cx);
         v_flex()
             .relative()
             .size_full()
@@ -2147,87 +2545,151 @@ impl Render for AgeVault {
             .text_color(p.ink)
             .child(self.render_title_bar(p, cx))
             .child(div().flex_1().min_h_0().flex().flex_col().child(body))
-            .when(self.confirm_export, |el| {
-                el.child(self.render_export_warning(p, cx))
-            })
+            .children(dialog)
     }
 }
 
 impl AgeVault {
-    /// Shown before the private key is exported: losing it, or letting it leak, is
-    /// the one mistake encryption cannot undo.
-    fn render_export_warning(&self, p: Pal, cx: &mut Context<Self>) -> impl IntoElement {
+    /// The open dialog: the private-key warning before an export (losing the key, or
+    /// letting it leak, is the one mistake encryption cannot undo), "back up first"
+    /// before a key without a backup goes out, or confirming a key's deletion.
+    fn render_dialog(&self, p: Pal, cx: &mut Context<Self>) -> Option<AnyElement> {
         let s = t();
-        div()
-            .id("export-warning")
-            .absolute()
-            .top_0()
-            .left_0()
-            .size_full()
-            .occlude()
-            .bg(black().opacity(if p.dark { 0.55 } else { 0.32 }))
-            .flex()
-            .items_center()
-            .justify_center()
-            .child(
-                v_flex()
-                    .w(px(380.))
-                    .items_center()
-                    .gap(px(12.))
-                    .px(px(24.))
-                    .pt(px(26.))
-                    .pb(px(20.))
-                    .rounded(px(16.))
-                    .bg(p.group)
-                    .border_1()
-                    .border_color(p.hairline)
-                    .shadow_lg()
-                    .child(
-                        div()
-                            .size(px(60.))
-                            .rounded_full()
-                            .bg(p.warning.opacity(0.14))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .child(Glyph::Warning.icon().size(px(32.)).text_color(p.warning)),
-                    )
-                    .child(
-                        text(16., p.ink)
-                            .mt(px(2.))
-                            .font_weight(FontWeight::BOLD)
-                            .text_center()
-                            .child(s.warn_title),
-                    )
-                    .child(
-                        text(13., p.ink2)
-                            .text_center()
-                            .line_height(relative(1.5))
-                            .child(s.warn_body),
-                    )
-                    .child(
-                        h_flex()
-                            .w_full()
-                            .mt(px(8.))
-                            .gap(px(10.))
-                            .child(pill("warn-cancel", s.cancel).large().grow().on_click(
-                                cx.listener(|this, _, _, cx| {
-                                    this.confirm_export = false;
-                                    cx.notify();
-                                }),
-                            ))
-                            .child(
-                                pill("warn-ok", s.warn_ok)
-                                    .primary()
-                                    .large()
-                                    .grow()
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.confirm_export = false;
-                                        this.save_key(window, cx);
-                                        cx.notify();
-                                    })),
-                            ),
-                    ),
-            )
+        let dialog = self.dialog.as_ref()?;
+        let close = cx.listener(|this, _, _, cx| {
+            this.dialog = None;
+            cx.notify();
+        });
+        let (color, title, body, ok, no) = match dialog {
+            Dialog::Export { public, then } => {
+                let (public, then) = (public.clone(), *then);
+                (
+                    p.warning,
+                    s.warn_title,
+                    s.warn_body,
+                    pill("dialog-ok", s.warn_ok).primary().on_click(cx.listener(
+                        move |this, _, window, cx| {
+                            this.dialog = None;
+                            this.save_key(&public, then, window, cx);
+                            cx.notify();
+                        },
+                    )),
+                    pill("dialog-no", s.cancel).on_click(close),
+                )
+            }
+            Dialog::ShareFirst { public, action } => {
+                let action = *action;
+                let warned = |this: &mut Self, public: &str| {
+                    if let Some(k) = this.keys.get_mut(public) {
+                        k.info.share_warned = true;
+                    }
+                    this.persist_keys();
+                };
+                (
+                    p.warning,
+                    s.share_first_title,
+                    s.share_first_body,
+                    pill("dialog-ok", s.back_up_now).primary().on_click({
+                        let public = public.clone();
+                        cx.listener(move |this, _, _, cx| {
+                            warned(this, &public);
+                            this.dialog = Some(Dialog::Export {
+                                public: public.clone(),
+                                then: Some(action),
+                            });
+                            cx.notify();
+                        })
+                    }),
+                    pill("dialog-no", s.continue_anyway).on_click({
+                        let public = public.clone();
+                        cx.listener(move |this, _, window, cx| {
+                            warned(this, &public);
+                            this.dialog = None;
+                            this.do_public(&public, action, window, cx);
+                            cx.notify();
+                        })
+                    }),
+                )
+            }
+            Dialog::Delete { public } => {
+                let public = public.clone();
+                (
+                    p.danger,
+                    s.delete_title,
+                    s.delete_body,
+                    pill("dialog-ok", s.delete).danger().on_click(cx.listener(
+                        move |this, _, window, cx| {
+                            this.dialog = None;
+                            this.delete_key(&public, window, cx);
+                        },
+                    )),
+                    pill("dialog-no", s.cancel).on_click(close),
+                )
+            }
+        };
+        let glyph = if matches!(dialog, Dialog::Delete { .. }) {
+            Glyph::Close
+        } else {
+            Glyph::Warning
+        };
+        Some(
+            div()
+                .id("dialog")
+                .absolute()
+                .top_0()
+                .left_0()
+                .size_full()
+                .occlude()
+                .bg(black().opacity(if p.dark { 0.55 } else { 0.32 }))
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(
+                    v_flex()
+                        .w(px(380.))
+                        .items_center()
+                        .gap(px(12.))
+                        .px(px(24.))
+                        .pt(px(26.))
+                        .pb(px(20.))
+                        .rounded(px(16.))
+                        .bg(p.group)
+                        .border_1()
+                        .border_color(p.hairline)
+                        .shadow_lg()
+                        .child(
+                            div()
+                                .size(px(60.))
+                                .rounded_full()
+                                .bg(color.opacity(0.14))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .child(glyph.icon().size(px(32.)).text_color(color)),
+                        )
+                        .child(
+                            text(16., p.ink)
+                                .mt(px(2.))
+                                .font_weight(FontWeight::BOLD)
+                                .text_center()
+                                .child(title),
+                        )
+                        .child(
+                            text(13., p.ink2)
+                                .text_center()
+                                .line_height(relative(1.5))
+                                .child(body),
+                        )
+                        .child(
+                            v_flex()
+                                .w_full()
+                                .mt(px(8.))
+                                .gap(px(8.))
+                                .child(h_flex().w_full().child(ok.large().grow()))
+                                .child(h_flex().w_full().child(no.large().grow())),
+                        ),
+                )
+                .into_any_element(),
+        )
     }
 }

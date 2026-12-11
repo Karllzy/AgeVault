@@ -4,6 +4,7 @@ import 'package:material_ui/material_ui.dart';
 
 import 'files.dart';
 import 'inbox.dart';
+import 'keyring.dart';
 import 'screens/keys_screen.dart';
 import 'screens/settings_screen.dart';
 import 'screens/vault_screen.dart';
@@ -15,7 +16,7 @@ import 'theme.dart';
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
   await RustLib.init();
-  await Future.wait([Workspace.init(), AppState.init()]);
+  await Future.wait([Workspace.init(), AppState.init(), Keyring.load()]);
   runApp(const AgeVaultApp());
   Inbox.init();
 }

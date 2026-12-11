@@ -2,6 +2,7 @@ import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../files.dart';
+import '../keyring.dart';
 import '../run_page.dart';
 import '../src/rust/api/vault.dart';
 import '../state.dart';
@@ -226,10 +227,11 @@ class _DecryptPageState extends State<DecryptPage> {
                   icon: Icons.person_outline_rounded,
                   style: PillStyle.tinted,
                   height: 44,
+                  // Every saved key at once: age tries each against the file.
                   onPressed: () {
-                    final mine = AppState.myKey.value;
-                    if (mine == null) return toast(context, s.noMyKey);
-                    AppState.identity.value = mine.identityFile;
+                    final mine = Keyring.keys.value;
+                    if (mine.isEmpty) return toast(context, s.noMyKey);
+                    AppState.identity.value = [for (final k in mine) k.identity.trim()].join('\n');
                   },
                 ),
               ],
@@ -244,6 +246,8 @@ class _DecryptPageState extends State<DecryptPage> {
   /// The public key an identity belongs to, from the `# public key:` line age-keygen
   /// writes, or the start of the secret key when there is none.
   String _publicHint(String identity) {
+    final n = RegExp(r'^AGE-SECRET-KEY-', multiLine: true).allMatches(identity).length;
+    if (n > 1) return S.current.keysLoaded.replaceAll('{n}', '$n');
     for (final line in identity.split('\n')) {
       final l = line.trim();
       if (l.startsWith('# public key:')) return shortKey(l.substring(13).trim());

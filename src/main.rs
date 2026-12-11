@@ -3,6 +3,7 @@
 
 mod app;
 mod i18n;
+mod keys;
 mod settings;
 mod ui;
 

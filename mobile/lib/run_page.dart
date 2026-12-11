@@ -3,6 +3,8 @@ import 'dart:async';
 import 'package:material_ui/material_ui.dart';
 
 import 'files.dart';
+import 'keyring.dart';
+import 'screens/keys_screen.dart';
 import 'src/rust/api/vault.dart';
 import 'state.dart';
 import 'strings.dart';
@@ -20,7 +22,7 @@ class RunPage extends StatefulWidget {
     required this.encrypt,
     required this.names,
     required Future<List<ItemResult>> Function(Job job) this.start,
-    this.recipients = 0,
+    this.keys = const [],
     this.packedAs,
   }) : batch = null;
 
@@ -28,13 +30,13 @@ class RunPage extends StatefulWidget {
     : encrypt = batch.encrypt,
       names = batch.names,
       start = null,
-      recipients = batch.recipients,
+      keys = batch.keys,
       packedAs = batch.packedAs;
 
   final bool encrypt;
   final List<String> names;
   final Future<List<ItemResult>> Function(Job job)? start;
-  final int recipients;
+  final List<String> keys;
   final String? packedAs;
   final Batch? batch;
 
@@ -63,7 +65,7 @@ class _RunPageState extends State<RunPage> {
               encrypt: widget.encrypt,
               names: widget.names,
               results: r,
-              recipients: widget.recipients,
+              keys: widget.keys,
               packedAs: widget.packedAs,
             );
             AppState.addRecent(b);
@@ -198,7 +200,7 @@ class _RunPageState extends State<RunPage> {
     }
     final foot = !widget.encrypt
         ? s.footDecrypt
-        : widget.recipients > 0
+        : widget.keys.isNotEmpty
         ? s.footEncKeys
         : s.footEncPass;
     final outputs = [for (final r in ok) r.output!];
@@ -256,7 +258,19 @@ class _RunPageState extends State<RunPage> {
                   for (final r in results) _row(context, r),
                 ],
               ),
-              if (ok.isNotEmpty) ...[const SizedBox(height: 26), Hint(foot, center: true)],
+              if (ok.isNotEmpty) ...[
+                const SizedBox(height: 26),
+                // Encrypted to a key made here whose private key has no backup yet: the
+                // files are lost with the phone, so say so until it is backed up.
+                ValueListenableBuilder(
+                  valueListenable: Keyring.keys,
+                  builder: (context, _, _) =>
+                      switch (widget.encrypt ? Keyring.notBackedUp(widget.keys) : []) {
+                        [final k, ...] => _BackupCard(k),
+                        _ => Hint(foot, center: true),
+                      },
+                ),
+              ],
             ],
           ),
         ),
@@ -336,6 +350,60 @@ class _RunPageState extends State<RunPage> {
       trailing: Padding(
         padding: const EdgeInsets.only(right: 8),
         child: Icon(Icons.check_rounded, size: 22, color: p.success),
+      ),
+    );
+  }
+}
+
+/// "Back up your private key", shown on the Done page while [k] has no backup.
+class _BackupCard extends StatelessWidget {
+  const _BackupCard(this.k);
+  final SavedKey k;
+
+  @override
+  Widget build(BuildContext context) {
+    final s = S.current;
+    final p = Palette.of(context);
+    return Container(
+      padding: const EdgeInsets.fromLTRB(16, 14, 16, 14),
+      decoration: BoxDecoration(
+        color: p.warning.withValues(alpha: 0.12),
+        borderRadius: BorderRadius.circular(16),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Row(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Icon(Icons.warning_amber_rounded, size: 24, color: p.warning),
+              const SizedBox(width: 12),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      s.backupTitle,
+                      style: TextStyle(fontSize: 16, fontWeight: FontWeight.w700, color: p.ink),
+                    ),
+                    const SizedBox(height: 4),
+                    Text(
+                      s.backupBody.replaceAll('{key}', shortKey(k.publicKey, head: 12, tail: 5)),
+                      style: TextStyle(fontSize: 14, height: 1.36, color: p.ink),
+                    ),
+                  ],
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 12),
+          Pill(
+            label: s.backupButton,
+            height: 40,
+            style: PillStyle.warning,
+            onPressed: () => backUpPrivateKey(context, k),
+          ),
+        ],
       ),
     );
   }

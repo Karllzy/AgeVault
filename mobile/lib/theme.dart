@@ -39,6 +39,9 @@ class Palette extends ThemeExtension<Palette> {
   final Color bar;
   final Color success, switchOn, danger, warning;
 
+  /// Text on a [warning] or [danger] fill.
+  Color get onAlert => ground == const Color(0xFF1C1C1E) ? ground : const Color(0xFFFFFFFF);
+
   static const light = Palette(
     ground: Color(0xFFF5F5F7),
     group: Color(0xFFFFFFFF),

@@ -49,6 +49,15 @@ fn hexa(v: u32) -> Hsla {
 }
 
 impl Pal {
+    /// Text on a warning or danger fill: dark on the bright dark-mode colours.
+    pub fn on_alert(&self) -> Hsla {
+        if self.dark {
+            self.ground
+        } else {
+            self.on_accent
+        }
+    }
+
     pub fn new(dark: bool) -> Pal {
         if dark {
             Pal {
@@ -236,6 +245,10 @@ pub enum Kind {
     Secondary,
     /// Text only, in the accent colour.
     Plain,
+    /// Filled with the warning colour: an action that prevents losing something.
+    Warning,
+    /// Filled with the danger colour: an action that cannot be undone.
+    Danger,
 }
 
 /// A capsule button.
@@ -273,6 +286,14 @@ impl Pill {
         self.kind = Kind::Plain;
         self
     }
+    pub fn warning(mut self) -> Self {
+        self.kind = Kind::Warning;
+        self
+    }
+    pub fn danger(mut self) -> Self {
+        self.kind = Kind::Danger;
+        self
+    }
     pub fn large(mut self) -> Self {
         self.large = true;
         self
@@ -302,6 +323,8 @@ impl RenderOnce for Pill {
             Kind::Primary => (p.accent, p.accent.opacity(0.88), p.on_accent),
             Kind::Secondary => (p.fill, p.fill_hover, p.ink),
             Kind::Plain => (p.ground.opacity(0.), p.accent_soft, p.accent),
+            Kind::Warning => (p.warning, p.warning.opacity(0.88), p.on_alert()),
+            Kind::Danger => (p.danger, p.danger.opacity(0.88), p.on_alert()),
         };
         let height = if self.large { px(40.) } else { px(30.) };
         h_flex()
@@ -322,11 +345,13 @@ impl RenderOnce for Pill {
             .bg(bg)
             .text_color(fg)
             .text_size(if self.large { px(14.) } else { px(13.) })
-            .font_weight(if self.kind == Kind::Primary {
-                FontWeight::SEMIBOLD
-            } else {
-                FontWeight::MEDIUM
-            })
+            .font_weight(
+                if matches!(self.kind, Kind::Primary | Kind::Warning | Kind::Danger) {
+                    FontWeight::SEMIBOLD
+                } else {
+                    FontWeight::MEDIUM
+                },
+            )
             .whitespace_nowrap()
             .when_some(self.glyph, |el, g| {
                 el.child(g.icon().size(if self.large { px(16.) } else { px(14.) }))

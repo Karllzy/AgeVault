@@ -6,6 +6,7 @@ use std::path::PathBuf;
 use serde::{Deserialize, Serialize};
 
 use crate::i18n::Lang;
+use crate::keys::KeyInfo;
 use agevault_core::archive::ArchiveFormat;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -25,10 +26,13 @@ pub struct Settings {
     /// Last key method used to decrypt: 0 = passphrase, 1 = private key.
     pub dec_mode: usize,
     /// Public keys of the last successful public-key encryption, filled in next time.
-    /// Only public keys are kept here: never passphrases or private keys.
+    /// Only public keys are kept here: never passphrases.
     pub recipients: String,
     /// Finished tasks, newest first.
     pub history: Vec<HistoryEntry>,
+    /// Key pairs made in AgeVault, newest or last used first. Only their public half is
+    /// here; the private keys are in the system credential store (see `keys.rs`).
+    pub keys: Vec<KeyInfo>,
 }
 
 /// One processed item, listed under "Recent" in the sidebar.
@@ -59,6 +63,7 @@ impl Default for Settings {
             dec_mode: 0,
             recipients: String::new(),
             history: Vec::new(),
+            keys: Vec::new(),
         }
     }
 }

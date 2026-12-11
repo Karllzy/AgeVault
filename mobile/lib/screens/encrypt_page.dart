@@ -4,6 +4,7 @@ import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../files.dart';
+import '../keyring.dart';
 import '../run_page.dart';
 import '../src/rust/api/vault.dart';
 import '../state.dart';
@@ -101,12 +102,12 @@ class _EncryptPageState extends State<EncryptPage> {
     FocusScope.of(context).unfocus();
     final byKey = AppState.encryptByKey.value;
     final EncryptWith with_;
-    var people = 0;
+    var keys = const <String>[];
     if (byKey) {
-      final keys = AppState.recipients.value;
+      keys = AppState.recipients.value;
       if (keys.isEmpty) return toast(context, s.errNoRecipients);
       try {
-        people = checkRecipients(text: keys.join('\n')).length;
+        checkRecipients(text: keys.join('\n'));
       } catch (e) {
         return toast(context, plainError(e));
       }
@@ -151,7 +152,7 @@ class _EncryptPageState extends State<EncryptPage> {
         builder: (_) => RunPage(
           encrypt: true,
           names: [for (final i in inputs) baseName(i)],
-          recipients: byKey ? people : 0,
+          keys: keys,
           packedAs: pack ? fmt : null,
           start: (job) async {
             try {
@@ -425,7 +426,7 @@ class _Recipients extends StatelessWidget {
               style: PillStyle.tinted,
               height: 44,
               onPressed: () {
-                final mine = AppState.myKey.value;
+                final mine = Keyring.current;
                 if (mine == null) return toast(context, s.noMyKey);
                 if (AppState.addRecipients([mine.publicKey]) == 0) toast(context, s.alreadyAdded);
               },
