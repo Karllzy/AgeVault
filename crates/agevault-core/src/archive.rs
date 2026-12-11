@@ -1,7 +1,7 @@
 //! Packing a folder into a single archive (zip or 7z) and unpacking it again.
 
 use std::fs::File;
-use std::io::{self, BufReader, BufWriter, Read, Write};
+use std::io::{self, BufReader, BufWriter, Read, Seek, Write};
 use std::path::Path;
 use std::sync::atomic::Ordering;
 
@@ -64,13 +64,92 @@ pub fn pack_folder(
 ) -> Result<()> {
     match format {
         ArchiveFormat::Zip => pack_zip(dir, out, progress),
-        ArchiveFormat::SevenZ => {
-            // sevenz-rust2 walks the folder itself; progress is reported as indeterminate.
-            sevenz_rust2::compress(dir, BufWriter::new(out))
-                .map_err(|e| anyhow::anyhow!("7z: {e}"))?
-                .flush()?;
-            Ok(())
+        ArchiveFormat::SevenZ => pack_7z(dir, out, progress, seven_z_options()),
+    }
+}
+
+/// LZMA2 settings for 7z packing: preset 3 (7-Zip's "fast") spread over up to four
+/// threads. Against preset 6 on one thread this packs about 10 times faster for about 12%
+/// more output, and needs about 120 MB of memory instead of 400 MB, which matters on
+/// phones.
+///
+/// Each thread compresses its own 4 MiB chunk, the smallest allowed (one dictionary). A
+/// thread only stops between chunks, so the chunk size bounds how long Cancel takes:
+/// about a second for data that does not compress.
+fn seven_z_options() -> sevenz_rust2::encoder_options::Lzma2Options {
+    let threads = std::thread::available_parallelism()
+        .map(|n| n.get() as u32)
+        .unwrap_or(1)
+        .clamp(1, 4);
+    sevenz_rust2::encoder_options::Lzma2Options::from_level_mt(3, threads, 4 << 20)
+}
+
+/// Packs a folder as 7z, one file at a time, so progress moves with every block read
+/// and Cancel takes effect within one read instead of after the whole folder.
+fn pack_7z(
+    dir: &Path,
+    out: File,
+    progress: &Progress,
+    options: sevenz_rust2::encoder_options::Lzma2Options,
+) -> Result<()> {
+    use sevenz_rust2::{ArchiveEntry, ArchiveWriter};
+
+    // The multi-threaded encoder takes in input faster than it compresses it, so the reader
+    // alone would only notice Cancel once the queued chunks are done. Failing the output
+    // too stops it as soon as a worker hands back a chunk.
+    let out = CancellableWriter {
+        inner: BufWriter::new(out),
+        progress,
+    };
+    let mut sz = ArchiveWriter::new(out).map_err(seven_z_error)?;
+    sz.set_content_methods(vec![options.into()]);
+    for entry in WalkDir::new(dir).min_depth(1).sort_by_file_name() {
+        let entry = entry?;
+        let name = entry
+            .path()
+            .strip_prefix(dir)?
+            .to_string_lossy()
+            .into_owned();
+        if entry.file_type().is_dir() {
+            sz.push_archive_entry::<&[u8]>(ArchiveEntry::from_path(entry.path(), name), None)
+                .map_err(seven_z_error)?;
+        } else if entry.file_type().is_file() {
+            let file =
+                File::open(entry.path()).with_context(|| entry.path().display().to_string())?;
+            let reader = CountingReader {
+                inner: BufReader::new(file),
+                progress,
+            };
+            sz.push_archive_entry(ArchiveEntry::from_path(entry.path(), name), Some(reader))
+                .map_err(seven_z_error)?;
         }
+        // Symbolic links are skipped on purpose, as for zip.
+        if progress.cancelled.load(Ordering::Relaxed) {
+            anyhow::bail!(crate::jobs::DecryptHint::Cancelled);
+        }
+    }
+    sz.finish()?.flush()?;
+    Ok(())
+}
+
+fn seven_z_error(e: sevenz_rust2::Error) -> anyhow::Error {
+    anyhow::anyhow!("7z: {e}")
+}
+
+/// A reader that advances `progress.done` and fails once the job is cancelled.
+struct CountingReader<'a, R> {
+    inner: R,
+    progress: &'a Progress,
+}
+
+impl<R: Read> Read for CountingReader<'_, R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if self.progress.cancelled.load(Ordering::Relaxed) {
+            return Err(io::Error::other("cancelled"));
+        }
+        let n = self.inner.read(buf)?;
+        self.progress.done.fetch_add(n as u64, Ordering::Relaxed);
+        Ok(n)
     }
 }
 
@@ -106,10 +185,13 @@ fn pack_zip(dir: &Path, out: File, progress: &Progress) -> Result<()> {
             zip.add_directory(format!("{name}/"), options)?;
         } else if entry.file_type().is_file() {
             zip.start_file(&name, options)?;
-            let mut src = BufReader::new(
-                File::open(entry.path()).with_context(|| entry.path().display().to_string())?,
-            );
-            copy_counting(&mut src, &mut zip, progress)?;
+            let file =
+                File::open(entry.path()).with_context(|| entry.path().display().to_string())?;
+            let mut src = CountingReader {
+                inner: BufReader::new(file),
+                progress,
+            };
+            io::copy(&mut src, &mut zip)?;
         }
         // Symbolic links are skipped on purpose.
     }
@@ -132,24 +214,27 @@ pub fn unpack(archive: &Path, dest: &Path, format: ArchiveFormat) -> Result<()> 
     Ok(())
 }
 
-/// `io::copy` that also advances `progress.done`.
-pub fn copy_counting(
-    src: &mut impl Read,
-    dst: &mut impl Write,
-    progress: &Progress,
-) -> io::Result<u64> {
-    let mut buf = vec![0u8; 256 * 1024];
-    let mut total = 0u64;
-    loop {
-        let n = match src.read(&mut buf) {
-            Ok(0) => break,
-            Ok(n) => n,
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-            Err(e) => return Err(e),
-        };
-        dst.write_all(&buf[..n])?;
-        total += n as u64;
-        progress.done.fetch_add(n as u64, Ordering::Relaxed);
+/// A writer that fails once the job is cancelled.
+struct CancellableWriter<'a, W> {
+    inner: W,
+    progress: &'a Progress,
+}
+
+impl<W: Write> Write for CancellableWriter<'_, W> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        if self.progress.cancelled.load(Ordering::Relaxed) {
+            return Err(io::Error::other("cancelled"));
+        }
+        self.inner.write(buf)
     }
-    Ok(total)
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+impl<W: Seek> Seek for CancellableWriter<'_, W> {
+    fn seek(&mut self, pos: io::SeekFrom) -> io::Result<u64> {
+        self.inner.seek(pos)
+    }
 }
