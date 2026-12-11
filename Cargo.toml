@@ -1,27 +1,44 @@
-[package]
-name = "agevault"
+[workspace]
+members = [".", "crates/agevault-core", "mobile/rust"]
+resolver = "3"
+
+[workspace.package]
 version = "0.1.0"
 edition = "2024"
-description = "A modern, multilingual desktop GUI for age encryption, with automatic folder archiving"
 license = "MIT"
+
+[workspace.dependencies]
+age = { version = "0.13.0", features = ["armor", "ssh"] }
+anyhow = "1.0.105"
+getrandom = "0.3.4"
+serde = { version = "1.0.230", features = ["derive"] }
+sevenz-rust2 = { version = "0.27.0", default-features = false, features = ["compress", "util"] }
+tempfile = "3.27.0"
+time = { version = "0.3", features = ["local-offset"] }
+walkdir = "3.1.0"
+zip = { version = "9.9.0", default-features = false, features = ["deflate-flate2-zlib-rs", "time"] }
+
+[package]
+name = "agevault"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "A modern, multilingual desktop GUI for age encryption, with automatic folder archiving"
 readme = "README.md"
 keywords = ["age", "encryption", "gui", "gpui"]
 categories = ["cryptography", "gui"]
 
 [dependencies]
-age = { version = "0.13.0", features = ["armor", "ssh"] }
-anyhow = "1.0.105"
+agevault-core = { path = "crates/agevault-core" }
+age.workspace = true
+anyhow.workspace = true
 dirs = "7.0.0"
-getrandom = "0.3.4"
 gpui-kit = "0.13.0"
-serde = { version = "1.0.230", features = ["derive"] }
+serde.workspace = true
 serde_json = "1.0.157"
-sevenz-rust2 = { version = "0.27.0", default-features = false, features = ["compress", "util"] }
 sys-locale = "0.3.2"
-tempfile = "3.27.0"
-time = { version = "0.3", features = ["local-offset"] }
-walkdir = "3.1.0"
-zip = { version = "9.9.0", default-features = false, features = ["deflate-flate2-zlib-rs", "time"] }
+time.workspace = true
+keyring = "4.2.0"
 
 [build-dependencies]
 embed-resource = "3.0.12"

@@ -1,0 +1,18 @@
+[package]
+name = "agevault_bridge"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[lib]
+crate-type = ["cdylib", "staticlib"]
+
+[dependencies]
+agevault-core = { path = "../../crates/agevault-core" }
+age.workspace = true
+anyhow.workspace = true
+flutter_rust_bridge = "=2.13.0"
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(frb_expand)'] }

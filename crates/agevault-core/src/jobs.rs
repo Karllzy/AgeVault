@@ -130,17 +130,12 @@ pub fn encrypt_path(input: &Path, opts: &EncryptOptions, progress: &Progress) ->
 
     if input.is_dir() {
         // 1. Pack the folder into a temporary archive in the output folder.
-        progress.start(
-            Stage::Compressing,
-            match opts.format {
-                ArchiveFormat::Zip => archive::folder_size(input),
-                ArchiveFormat::SevenZ => 0,
-            },
-        );
+        progress.start(Stage::Compressing, archive::folder_size(input));
         let packed = NamedTempFile::new_in(&out_dir)?;
-        archive::pack_folder(input, packed.reopen()?, opts.format, progress)
-            .with_context(|| format!("packing {}", input.display()))?;
+        let result = archive::pack_folder(input, packed.reopen()?, opts.format, progress);
+        // A cancelled pack fails with whatever error the archive library wraps it in.
         check_cancel(progress)?;
+        result.with_context(|| format!("packing {}", input.display()))?;
 
         // 2. Encrypt the archive.
         let target = unique_path(&out_dir, &format!("{name}.{}.age", opts.format.extension()));
@@ -455,6 +450,60 @@ mod tests {
                 // Only the source, the .age file and the extracted folder remain.
                 assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 3);
             }
+        }
+    }
+
+    #[test]
+    fn cancel_stops_packing_a_folder() {
+        for format in [ArchiveFormat::Zip, ArchiveFormat::SevenZ] {
+            let dir = tempfile::tempdir().unwrap();
+            let src = dir.path().join("big");
+            std::fs::create_dir(&src).unwrap();
+            // Incompressible data, so packing takes a while even in a release build.
+            let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+            for i in 0..3 {
+                let data: Vec<u8> = (0..(20 << 20) / 8)
+                    .flat_map(|_| {
+                        seed ^= seed << 13;
+                        seed ^= seed >> 7;
+                        seed ^= seed << 17;
+                        seed.to_le_bytes()
+                    })
+                    .collect();
+                std::fs::write(src.join(format!("{i}.bin")), data).unwrap();
+            }
+
+            let p = Progress::default();
+            let started = std::time::Instant::now();
+            let result = std::thread::scope(|s| {
+                let job = s.spawn(|| {
+                    encrypt_path(
+                        &src,
+                        &EncryptOptions {
+                            key: EncryptKey::Passphrase(pass("pw")),
+                            armor: false,
+                            format,
+                            output_dir: None,
+                        },
+                        &p,
+                    )
+                });
+                std::thread::sleep(std::time::Duration::from_millis(200));
+                p.cancelled.store(true, Ordering::Relaxed);
+                job.join().unwrap()
+            });
+
+            let err = result.expect_err("a cancelled job fails");
+            assert_eq!(
+                err.downcast_ref::<DecryptHint>(),
+                Some(&DecryptHint::Cancelled)
+            );
+            assert!(
+                started.elapsed() < std::time::Duration::from_secs(5),
+                "{format:?}"
+            );
+            // Nothing is left next to the source: no archive, no temporary file.
+            assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
         }
     }
 
