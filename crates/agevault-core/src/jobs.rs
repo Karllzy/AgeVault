@@ -325,10 +325,24 @@ mod tests {
         std::fs::write(root.join("a.txt"), "hello").unwrap();
         std::fs::write(root.join("sub/b.bin"), vec![7u8; 300_000]).unwrap();
         std::fs::write(root.join("sub/deeper/中文.txt"), "你好").unwrap();
+        File::create(root.join("empty.txt")).unwrap();
+        for (i, f) in ["a.txt", "sub/b.bin", "sub/deeper/中文.txt", "empty.txt"]
+            .iter()
+            .enumerate()
+        {
+            let time = std::time::UNIX_EPOCH
+                + std::time::Duration::new(1_700_000_001 + i as u64, 123_456_700);
+            File::options()
+                .write(true)
+                .open(root.join(f))
+                .unwrap()
+                .set_modified(time)
+                .unwrap();
+        }
     }
 
     fn assert_same_tree(a: &Path, b: &Path) {
-        for f in ["a.txt", "sub/b.bin", "sub/deeper/中文.txt"] {
+        for f in ["a.txt", "sub/b.bin", "sub/deeper/中文.txt", "empty.txt"] {
             assert_eq!(
                 std::fs::read(a.join(f)).unwrap(),
                 std::fs::read(b.join(f)).unwrap(),
@@ -336,6 +350,29 @@ mod tests {
             );
         }
         assert!(b.join("empty").is_dir());
+        // Both NTFS and 7z store ticks of 100 ns. Include parents and empty directories.
+        for path in [
+            "a.txt",
+            "sub/b.bin",
+            "sub/deeper/中文.txt",
+            "empty.txt",
+            "sub",
+            "sub/deeper",
+            "empty",
+        ] {
+            let ticks = |dir: &Path| {
+                dir.join(path)
+                    .metadata()
+                    .unwrap()
+                    .modified()
+                    .unwrap()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+                    / 100
+            };
+            assert_eq!(ticks(a), ticks(b), "mtime of {path}");
+        }
     }
 
     #[test]

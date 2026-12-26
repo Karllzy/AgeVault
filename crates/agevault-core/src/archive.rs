@@ -8,10 +8,12 @@ use std::sync::atomic::Ordering;
 use anyhow::{Context as _, Result};
 use serde::{Deserialize, Serialize};
 use walkdir::WalkDir;
-use zip::write::SimpleFileOptions;
+use zip::write::FullFileOptions;
 use zip::{CompressionMethod, ZipArchive, ZipWriter};
 
 use crate::jobs::Progress;
+
+mod timestamps;
 
 /// The archive format used to turn a folder into a single file before encryption.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -155,7 +157,8 @@ impl<R: Read> Read for CountingReader<'_, R> {
 
 fn pack_zip(dir: &Path, out: File, progress: &Progress) -> Result<()> {
     let mut zip = ZipWriter::new(BufWriter::new(out));
-    let base = SimpleFileOptions::default()
+    let zone = jiff::tz::TimeZone::system();
+    let base = FullFileOptions::default()
         .compression_method(CompressionMethod::Deflated)
         .large_file(true);
 
@@ -169,16 +172,11 @@ fn pack_zip(dir: &Path, out: File, progress: &Progress) -> Result<()> {
             .collect::<Vec<_>>()
             .join("/");
 
-        let mut options = base;
+        let mut options = base.clone();
         if let Ok(meta) = entry.metadata()
             && let Ok(modified) = meta.modified()
         {
-            let t = time::OffsetDateTime::from(modified);
-            if let Ok(dt) =
-                zip::DateTime::try_from(time::PrimitiveDateTime::new(t.date(), t.time()))
-            {
-                options = options.last_modified_time(dt);
-            }
+            options = timestamps::zip_options(options, modified, &zone)?;
         }
 
         if entry.file_type().is_dir() {
@@ -206,9 +204,33 @@ pub fn unpack(archive: &Path, dest: &Path, format: ArchiveFormat) -> Result<()> 
         ArchiveFormat::Zip => {
             let mut zip = ZipArchive::new(BufReader::new(File::open(archive)?))?;
             zip.extract(dest)?;
+            timestamps::restore_zip(zip, dest)?;
         }
         ArchiveFormat::SevenZ => {
-            sevenz_rust2::decompress_file(archive, dest).map_err(|e| anyhow::anyhow!("7z: {e}"))?;
+            let mut times = timestamps::Pending::default();
+            sevenz_rust2::decompress_file_with_extract_fn(archive, dest, |entry, reader, path| {
+                // Keep the library's safe_join and file/permission handling.
+                let keep_going = sevenz_rust2::default_entry_extract_fn(entry, reader, path)?;
+                let modified = if entry.has_last_modified_date {
+                    timestamps::filetime(entry.last_modified_date.into())
+                } else {
+                    None
+                };
+                // 0.27 also sets the FILETIME epoch on nonempty files with
+                // no mtime. In that case leave them dated at extraction.
+                let time = modified.or_else(|| {
+                    (!entry.is_directory() && entry.size() > 0).then(std::time::SystemTime::now)
+                });
+                if let Some(time) = time {
+                    let relative = path
+                        .strip_prefix(dest)
+                        .map_err(|_| io::Error::other("invalid extraction path"))?;
+                    times.push(relative.to_owned(), time);
+                }
+                Ok(keep_going)
+            })
+            .map_err(seven_z_error)?;
+            times.restore(dest)?;
         }
     }
     Ok(())
