@@ -289,7 +289,7 @@ dependencies = [
 
 [[package]]
 name = "agevault"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "age",
  "agevault-core",
@@ -306,7 +306,7 @@ dependencies = [
 
 [[package]]
 name = "agevault-core"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "age",
  "anyhow",
@@ -324,7 +324,7 @@ dependencies = [
 
 [[package]]
 name = "agevault_bridge"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "age",
  "agevault-core",
