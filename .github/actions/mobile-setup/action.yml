@@ -1,0 +1,54 @@
+name: Set up AgeVault mobile
+description: Install the SDKs required by the checked-in Flutter and Cargokit projects
+outputs:
+  version:
+    description: Cargo workspace release version
+    value: ${{ steps.version.outputs.version }}
+runs:
+  using: composite
+  steps:
+    - if: runner.os == 'Linux'
+      uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+      with:
+        distribution: temurin
+        java-version: '17'
+
+    # Matches mobile/.metadata (493b58a7) and the Dart SDK constraint.
+    - uses: subosito/flutter-action@65e5822761c45b7f5db6a348c78e39e77e3ff2dc # v2.24.0
+      with:
+        flutter-version: '3.50.3'
+        channel: stable
+
+    - name: Prepare Rust targets and native SDKs
+      shell: bash
+      run: |
+        rustup toolchain install stable --profile minimal
+        rustup default stable
+        if [[ "$RUNNER_OS" == Linux ]]; then
+          # Cargokit adds both x86 targets in debug builds.
+          rustup target add aarch64-linux-android armv7-linux-androideabi \
+            x86_64-linux-android i686-linux-android
+          sdkmanager "platforms;android-36" "build-tools;36.0.0" "ndk;28.2.13676358"
+        else
+          rustup target add aarch64-apple-ios
+          xcodebuild -version
+          pod --version
+        fi
+
+    - name: Read the shared Rust version
+      id: version
+      shell: bash
+      run: |
+        cargo metadata --no-deps --locked --format-version 1 | python3 -c '
+        import json, sys
+        packages = json.load(sys.stdin)["packages"]
+        version, = [p["version"] for p in packages if p["name"] == "agevault_bridge"]
+        print("version=" + version)
+        ' >> "$GITHUB_OUTPUT"
+
+    - name: Resolve locked Flutter packages
+      shell: bash
+      working-directory: mobile
+      run: |
+        flutter --version
+        flutter pub get --enforce-lockfile

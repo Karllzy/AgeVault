@@ -55,4 +55,51 @@ void main() {
     final key = generateKey(postQuantum: true, created: 'test');
     expect(checkRecipients(text: key.publicKey).single.kind, KeyKind.postQuantum);
   });
+
+  for (final format in [FolderFormat.zip, FolderFormat.sevenZ]) {
+    test('${format.name} restores file times and empty entries', () async {
+      final root = await Directory.systemTemp.createTemp('agevault-archive-');
+      addTearDown(() => root.deleteSync(recursive: true));
+      final source = Directory('${root.path}/photos')..createSync();
+      final nested = Directory('${source.path}/nested')..createSync();
+      Directory('${source.path}/empty-dir').createSync();
+      final note = File('${nested.path}/note.txt')..writeAsStringSync('mobile');
+      final empty = File('${source.path}/empty.txt')..createSync();
+      // Odd seconds detect a lost extended ZIP timestamp (DOS rounds to 2 s).
+      final modified = DateTime.utc(2024, 6, 15, 7, 8, 9);
+      note.setLastModifiedSync(modified);
+      empty.setLastModifiedSync(modified);
+      final sealed = Directory('${root.path}/sealed')..createSync();
+      final opened = Directory('${root.path}/opened')..createSync();
+      final key = generateKey(postQuantum: false, created: 'test');
+      final enc = (await encrypt(
+        job: Job(),
+        inputs: [source.path],
+        with_: EncryptWith.recipients(key.publicKey),
+        format: format,
+        outputDir: sealed.path,
+      )).single;
+      expect(enc.error, isNull, reason: enc.message);
+      final ext = format == FolderFormat.zip ? 'zip' : '7z';
+      expect(enc.output, endsWith('photos.$ext.age'));
+
+      final dec = (await decrypt(
+        job: Job(),
+        inputs: [enc.output!],
+        with_: DecryptWith.identity(key.identityFile),
+        outputDir: opened.path,
+      )).single;
+      expect(dec.error, isNull, reason: dec.message);
+      expect(dec.isDir, isTrue);
+      expect(dec.output, '${opened.path}/photos');
+      final restored = File('${dec.output}/nested/note.txt');
+      final restoredEmpty = File('${dec.output}/empty.txt');
+      expect(restored.readAsStringSync(), 'mobile');
+      expect(restoredEmpty.lengthSync(), 0);
+      expect(Directory('${dec.output}/empty-dir').listSync(), isEmpty);
+      for (final file in [restored, restoredEmpty]) {
+        expect(file.lastModifiedSync().toUtc(), modified);
+      }
+    });
+  }
 }
