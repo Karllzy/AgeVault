@@ -82,9 +82,11 @@ jobs:
         env:
           VERSION: ${{ steps.mobile.outputs.version }}
         run: |
-          flutter build apk --release --no-pub \
+          # Release needs its own plugin registrant without integration_test.
+          flutter build apk --release \
             --target-platform android-arm,android-arm64,android-x64 \
             --build-name "$VERSION" --build-number "$GITHUB_RUN_NUMBER"
+          git diff --exit-code -- pubspec.lock
           apk=build/app/outputs/flutter-apk/app-release.apk
           test -s "$apk"
           "$ANDROID_HOME/build-tools/36.0.0/apksigner" verify "$apk"
@@ -153,8 +155,9 @@ jobs:
           VERSION: ${{ steps.mobile.outputs.version }}
         run: |
           # Flutter sets up CocoaPods for the Cargokit plugin alongside SwiftPM.
-          flutter build ios --release --no-codesign --no-pub \
+          flutter build ios --release --no-codesign \
             --build-name "$VERSION" --build-number "$GITHUB_RUN_NUMBER"
+          git diff --exit-code -- pubspec.lock
           app=build/ios/iphoneos/Runner.app
           xcrun lipo -info "$app/Runner"
           xcrun lipo "$app/Runner" -verify_arch arm64
