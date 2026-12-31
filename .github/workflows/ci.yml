@@ -155,11 +155,19 @@ jobs:
           # Flutter sets up CocoaPods for the Cargokit plugin alongside SwiftPM.
           flutter build ios --release --no-codesign --no-pub \
             --build-name "$VERSION" --build-number "$GITHUB_RUN_NUMBER"
-          binary=build/ios/iphoneos/Runner.app/Runner
-          test -s "$binary"
-          xcrun lipo "$binary" -verify_arch arm64
-          xcrun nm -gU "$binary" > "$RUNNER_TEMP/runner-symbols.txt"
-          grep -F '_frbgen_agevault_rust_arc_increment_strong_count_' "$RUNNER_TEMP/runner-symbols.txt"
+          app=build/ios/iphoneos/Runner.app
+          xcrun lipo -info "$app/Runner"
+          xcrun lipo "$app/Runner" -verify_arch arm64
+          # Flutter's Podfile uses use_frameworks!; the FFI exports normally
+          # belong to the embedded framework, or to Runner for static linking.
+          bridge="$app/Frameworks/agevault_bridge.framework/agevault_bridge"
+          if [[ ! -f "$bridge" ]]; then bridge="$app/Runner"; fi
+          echo "Checking Rust FFI exports in $bridge"
+          xcrun lipo "$bridge" -verify_arch arm64
+          xcrun nm -arch arm64 -gU "$bridge" > "$RUNNER_TEMP/bridge-symbols.txt"
+          for op in increment decrement; do
+            grep -F "_frbgen_agevault_rust_arc_${op}_strong_count_" "$RUNNER_TEMP/bridge-symbols.txt"
+          done
 
   android-release:
     name: Sign and attach Android APK
